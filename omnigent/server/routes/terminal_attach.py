@@ -532,6 +532,15 @@ class _RunnerWSClosed(Exception):
         self.side = side
 
 
+def _is_send_after_close(exc: RuntimeError) -> bool:
+    """Whether Starlette or uvicorn refused a send because the WebSocket already closed."""
+    message = str(exc)
+    return (
+        "once a close message has been sent" in message
+        or "after sending 'websocket.close'" in message
+    )
+
+
 async def _shuttle_ws_frames(
     browser_ws: WebSocket,
     runner_ws: object,
@@ -580,15 +589,22 @@ async def _shuttle_ws_frames(
         first_output_callback = on_first_output
         while True:
             msg = await runner_ws.recv()  # type: ignore[attr-defined]
-            if isinstance(msg, bytes | bytearray | memoryview):
-                data = bytes(msg)
-                await browser_ws.send_bytes(data)
-                # Binary frames carry pane output; text frames carry control JSON.
-                if data and first_output_callback is not None:
-                    first_output_callback()
-                    first_output_callback = None
-            else:
-                await browser_ws.send_text(msg)
+            data = bytes(msg) if isinstance(msg, bytes | bytearray | memoryview) else None
+            try:
+                if data is not None:
+                    await browser_ws.send_bytes(data)
+                else:
+                    await browser_ws.send_text(msg)
+            except (WebSocketDisconnect, OSError):
+                return
+            except RuntimeError as exc:
+                if not _is_send_after_close(exc):
+                    raise
+                return
+            # Binary frames carry pane output; text frames carry control JSON.
+            if data and first_output_callback is not None:
+                first_output_callback()
+                first_output_callback = None
 
     tasks = {
         asyncio.create_task(_browser_to_runner()): "client-to-runner",

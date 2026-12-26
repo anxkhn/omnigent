@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import time
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
@@ -1083,3 +1084,60 @@ def test_a_runner_send_failure_closes_the_live_attach(app: FastAPI) -> None:
             receive_json_before(ws, time.monotonic() + budget(5.0))
 
     assert closed.value.code == 1011
+
+
+@pytest.mark.parametrize("frame", [b"terminal output", '{"type": "clipboard-write"}'])
+@pytest.mark.parametrize(
+    ("send_error", "log_level"),
+    [
+        (WebSocketDisconnect(1001), logging.INFO),
+        (ConnectionResetError("client disconnected"), logging.INFO),
+        (
+            RuntimeError('Cannot call "send" once a close message has been sent.'),
+            logging.INFO,
+        ),
+        (
+            RuntimeError(
+                "Unexpected ASGI message 'websocket.send', after sending 'websocket.close' "
+                "or response already completed."
+            ),
+            logging.INFO,
+        ),
+        (
+            RuntimeError(
+                'Expected ASGI message "websocket.send" or "websocket.close", but got "other"'
+            ),
+            logging.WARNING,
+        ),
+    ],
+    ids=["disconnect", "os-disconnect", "starlette-closed", "uvicorn-closed", "unrelated-error"],
+)
+def test_only_unexpected_browser_send_failures_log_a_warning(
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    frame: bytes | str,
+    send_error: Exception,
+    log_level: int,
+) -> None:
+    """A browser leaving mid-output ends the relay quietly; other send errors still warn."""
+
+    async def _fail_send(self: WebSocket, data: bytes | str) -> None:
+        raise send_error
+
+    monkeypatch.setattr(WebSocket, "send_bytes", _fail_send)
+    monkeypatch.setattr(WebSocket, "send_text", _fail_send)
+    set_runner_ws_factory(_FakeRunnerWSFactory(_FakeRunnerWSConn(outgoing=[frame])))
+
+    with (
+        caplog.at_level(logging.INFO, logger="omnigent.server.routes.terminal_attach"),
+        TestClient(app).websocket_connect(
+            "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach"
+        ) as ws,
+        pytest.raises(WebSocketDisconnect),
+    ):
+        receive_json_before(ws, time.monotonic() + budget(5.0))
+
+    [record] = [r for r in caplog.records if "terminal attach relay ended" in r.getMessage()]
+    assert record.levelno == log_level
+    assert "side=runner-to-client" in record.getMessage()
