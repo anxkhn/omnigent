@@ -11,6 +11,7 @@ import codecs
 import ipaddress
 import json
 import logging
+import re
 from collections.abc import AsyncIterator
 from typing import Any
 from urllib.parse import urlsplit
@@ -283,6 +284,74 @@ class OpenAICompatibleAdapter(BaseAdapter):
                 parsed = _parse_sse_line(line)
                 if parsed is not None:
                     yield parsed
+
+
+# Matches a model lacking the parameter, not an invalid effort value.
+_EFFORT_REJECTION = re.compile(
+    r"(?:does not support parameter|argument not supported on this model:)\s*reasoning_?effort",
+    re.IGNORECASE,
+)
+
+
+class XAIAdapter(OpenAICompatibleAdapter):
+    """Adapter that omits ``reasoning_effort`` once a Grok model has rejected it."""
+
+    def __init__(self, base_url: str | None = None) -> None:
+        super().__init__(base_url)
+        self._effort_rejections: set[tuple[str, str]] = set()
+
+    def _omit_rejected_effort(self, url: str, payload: dict[str, Any]) -> None:
+        if (url, payload["model"]) in self._effort_rejections:
+            payload.pop("reasoning_effort", None)
+
+    def _record_rejection(
+        self, error: httpx.HTTPStatusError, url: str, payload: dict[str, Any]
+    ) -> bool:
+        """Record an effort rejection; return whether the request should be retried."""
+        if (
+            "reasoning_effort" not in payload
+            or error.response.status_code != 400
+            or not _EFFORT_REJECTION.search(error.response.text)
+        ):
+            return False
+        model = payload["model"]
+        _logger.warning("xai/%s rejected reasoning_effort; retrying once without it", model)
+        self._effort_rejections.add((url, model))
+        return True
+
+    async def _send_request(
+        self,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        timeout: int = _REQUEST_TIMEOUT,
+    ) -> dict[str, Any]:
+        self._omit_rejected_effort(url, payload)
+        try:
+            return await super()._send_request(url, headers, payload, timeout)
+        except httpx.HTTPStatusError as error:
+            if not self._record_rejection(error, url, payload):
+                raise
+        return await self._send_request(url, headers, payload, timeout)
+
+    async def _stream_request(
+        self,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        timeout: int = _STREAM_TIMEOUT,
+    ) -> AsyncIterator[dict[str, Any]]:
+        self._omit_rejected_effort(url, payload)
+        # A status error precedes the first chunk, so a retry never repeats output.
+        try:
+            async for chunk in super()._stream_request(url, headers, payload, timeout):
+                yield chunk
+            return
+        except httpx.HTTPStatusError as error:
+            if not self._record_rejection(error, url, payload):
+                raise
+        async for chunk in self._stream_request(url, headers, payload, timeout):
+            yield chunk
 
 
 def _parse_sse_line(line: str) -> dict[str, Any] | None:

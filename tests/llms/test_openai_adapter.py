@@ -2,12 +2,14 @@
 
 import asyncio
 import json
+import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 
 from omnigent.databricks_ai_gateway import REQUEST_TAGS_HEADER
+from omnigent.llms.adapters import _create_adapter
 from omnigent.llms.adapters.openai import (
     OpenAIAdapter,
     OpenAICompatibleAdapter,
@@ -817,3 +819,52 @@ def test_streamed_400_overflow_classified_as_context_window_exceeded(
     assert err.actual_tokens == 131015
     assert err.detail is not None
     assert "maximum context length" in (err.detail.response_body or "")
+
+
+async def _send_with_effort(monkeypatch, provider, stream, error, calls=1):
+    """Call an endpoint that rejects effort with ``error``; return whether each request had it."""
+    sent_effort: list[bool | str] = []
+    real_client = httpx.AsyncClient
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent_effort.append("reasoning_effort" in json.loads(request.content))
+        if error and sent_effort[-1]:
+            return httpx.Response(400, json={"error": error})
+        return httpx.Response(200, text='data: {"ok": true}\n\n' if stream else '{"ok": true}')
+
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(transport=transport, **kw))
+    adapter = _create_adapter(provider)
+    try:
+        for _ in range(calls):
+            result = await adapter.chat_completions(
+                [], "grok-4", None, stream, {"reasoning_effort": "high"}
+            )
+            assert ([chunk async for chunk in result] if stream else [result]) == [{"ok": True}]
+    except httpx.HTTPStatusError:
+        sent_effort.append("raised")
+    return sent_effort
+
+
+_EFFORT_REJECTED = "Model grok-4 does not support parameter reasoningEffort."
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("provider", "error", "expected"),
+    [
+        ("xai", None, [True, True]),
+        ("xai", _EFFORT_REJECTED, [True, False, False]),
+        ("xai", "Argument not supported on this model: reasoning_effort", [True, False, False]),
+        ("xai", "reasoning_effort must be one of the supported values", [True, "raised"]),
+        ("xai", "Multi Agent requests are not allowed on chat completions", [True, "raised"]),
+        ("groq", _EFFORT_REJECTED, [True, "raised"]),
+    ],
+)
+async def test_xai_retries_once_without_rejected_effort(
+    monkeypatch, caplog, stream, provider, error, expected
+):
+    with caplog.at_level(logging.WARNING):
+        assert await _send_with_effort(monkeypatch, provider, stream, error, calls=2) == expected
+    warned = "xai/grok-4 rejected reasoning_effort" in caplog.text
+    assert warned == (expected == [True, False, False])

@@ -69,6 +69,10 @@ def _create_adapter(provider: str, **kwargs: Any) -> BaseAdapter:
             from omnigent.llms.adapters.openai import OpenAIAdapter
 
             return OpenAIAdapter(base_url=resolved_url)
+        if provider == "xai":
+            from omnigent.llms.adapters.openai import XAIAdapter
+
+            return XAIAdapter(base_url=resolved_url)
         from omnigent.llms.adapters.openai import OpenAICompatibleAdapter
 
         return OpenAICompatibleAdapter(base_url=resolved_url)
