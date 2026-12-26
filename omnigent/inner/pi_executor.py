@@ -20,7 +20,7 @@ OpenAI Completions for others) and ``PI_CODING_AGENT_DIR`` is set so Pi
 picks it up.
 
 Requirements:
-    The ``pi`` CLI must be installed and on PATH. Pi >= 0.80.4 reports
+    The ``pi`` CLI must be installed. Pi >= 0.80.4 reports
     ``agent_settled``, which this executor uses as the turn boundary; older
     builds end a turn at ``agent_end`` and can return before an automatic
     retry or compaction finishes.
@@ -56,7 +56,7 @@ from importlib.resources import files
 from typing import Any, NotRequired, Protocol, TypeAlias, TypedDict, cast
 from urllib.parse import urlparse as _urlparse
 
-from omnigent._platform import IS_WINDOWS
+from omnigent._platform import IS_WINDOWS, resolve_cli_binary
 from omnigent.databricks_ai_gateway import PI_AGENT, gateway_attribution_headers, is_ug_route
 from omnigent.debug_logging import debug_event
 from omnigent.harnesses.pi_native.credentials import (
@@ -807,8 +807,31 @@ module.exports = function(pi) {{
 
 
 def _find_pi_cli() -> str | None:
-    """Find the ``pi`` CLI on PATH."""
-    return shutil.which("pi")
+    """Find the ``pi`` CLI in PATH or a standard install directory."""
+    return resolve_cli_binary("pi")
+
+
+def _pi_command(pi_path: str) -> list[str]:
+    if not IS_WINDOWS or not pi_path.lower().endswith((".cmd", ".bat")):
+        return [pi_path]
+
+    # Bypass cmd.exe so it cannot interpret prompt text as shell syntax.
+    shim = pathlib.Path(pi_path)
+    match = re.search(
+        r'"(?:%dp0%|%~dp0)[\\/]*([^"\r\n]+\.[cm]?js)"\s+%\*\s*$',
+        shim.read_text(encoding="utf-8"),
+        re.IGNORECASE | re.MULTILINE,
+    )
+    if not match:
+        raise RuntimeError(f"Unrecognized Pi npm wrapper: {shim}")
+    script = shim.parent / match[1].replace("\\", "/")
+    if not script.is_file():
+        raise FileNotFoundError(f"Pi npm entrypoint not found: {script}")
+    local_node = shim.with_name("node.exe")
+    node = str(local_node) if local_node.is_file() else resolve_cli_binary("node.exe")
+    if not node:
+        raise FileNotFoundError(f"Cannot find node.exe for {shim}")
+    return [node, str(script)]
 
 
 # ---------------------------------------------------------------------------
@@ -1361,7 +1384,7 @@ class _PiRpcSession:
         :param extra_args: Extra CLI tokens (``--extension``,
             ``--tools``, ...). ``None`` appends nothing.
         """
-        args = [pi_path, "--mode", "rpc", "--no-session"]
+        args = [*_pi_command(pi_path), "--mode", "rpc", "--no-session"]
         if model:
             pi_coding_agent_dir = env.get("PI_CODING_AGENT_DIR")
             args.extend(
@@ -1386,6 +1409,7 @@ class _PiRpcSession:
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
             env=env,
+            **spawn_kwargs(),
         )
         self._read_task = asyncio.create_task(self._reader())
         self._stderr_task = asyncio.create_task(self._stderr_reader())
@@ -2331,7 +2355,7 @@ class PiExecutor(Executor):
         resolved_pi = pi_path or _find_pi_cli()
         if not resolved_pi:
             raise ImportError(
-                "PiExecutor requires the 'pi' CLI on PATH. "
+                "PiExecutor requires the 'pi' CLI. "
                 "Install it with: npm install -g @earendil-works/pi-coding-agent"
             )
         self._pi_path = resolved_pi

@@ -1702,6 +1702,49 @@ class TestToolServer(unittest.TestCase):
 
 
 class TestPiRpcSession(unittest.TestCase):
+    def test_start_rejects_unknown_windows_wrapper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shim = Path(tmp) / "pi.cmd"
+            shim.write_text("@echo off")
+            with (
+                patch("omnigent.inner.pi_executor.IS_WINDOWS", True),
+                patch("omnigent.inner.pi_executor._create_subprocess_exec") as spawn,
+                self.assertRaisesRegex(RuntimeError, "Unrecognized Pi npm wrapper"),
+            ):
+                _run(_PiRpcSession().start(str(shim), env={}))
+            spawn.assert_not_called()
+
+    def test_start_unwraps_windows_npm_shim_and_passes_spawn_options(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shim = Path(tmp) / "pi.cmd"
+            script = shim.parent / "node_modules" / "pi-coding-agent" / "cli.js"
+            script.parent.mkdir(parents=True)
+            script.touch()
+            node = shim.with_name("node.exe")
+            node.touch()
+            shim.write_text(r'@"%_prog%" "%dp0%\node_modules\pi-coding-agent\cli.js" %*')
+
+            async def run():
+                rpc = _PiRpcSession()
+                await rpc.start(str(shim), env={})
+                await rpc.close()
+
+            with (
+                patch("omnigent.inner.pi_executor.IS_WINDOWS", True),
+                patch(
+                    "omnigent.inner.pi_executor.spawn_kwargs", return_value={"creationflags": 512}
+                ),
+                patch(
+                    "omnigent.inner.pi_executor._create_subprocess_exec",
+                    return_value=_FakeProcess(),
+                ) as spawn,
+            ):
+                _run(run())
+            self.assertEqual(
+                spawn.call_args.args[:5], (str(node), str(script), "--mode", "rpc", "--no-session")
+            )
+            self.assertEqual(spawn.call_args.kwargs["creationflags"], 512)
+
     def test_reader_accepts_single_stdout_line_larger_than_default_stream_limit(self):
         async def _test():
             rpc = _PiRpcSession()
@@ -1824,10 +1867,16 @@ class TestPiRpcSession(unittest.TestCase):
 
 
 class TestPiExecutorConstructor(unittest.TestCase):
-    def test_constructor_finds_pi(self):
-        with patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"):
-            executor = PiExecutor()
-        self.assertEqual(executor._pi_path, "/usr/bin/pi")
+    def test_constructor_finds_pi_off_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pi = Path(tmp) / ("pi.exe" if os.name == "nt" else "pi")
+            pi.touch(mode=0o755)
+            with (
+                patch("shutil.which", return_value=None),
+                patch("omnigent._platform._cli_fallback_dirs", return_value=(pi.parent,)),
+            ):
+                executor = PiExecutor()
+            self.assertEqual(executor._pi_path, str(pi))
 
     def test_constructor_raises_when_pi_not_found(self):
         with patch("omnigent.inner.pi_executor._find_pi_cli", return_value=None):
