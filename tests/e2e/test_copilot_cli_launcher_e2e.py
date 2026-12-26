@@ -33,8 +33,8 @@ _QUIT_TIMEOUT_S = 15.0
 _STOP_GRACE_S = 10.0
 
 _REPL_READY_RE = r"state: sleeping|❯ "
-_COPILOT_EXTRA_RE = r"omnigent\[copilot\]|github-copilot-sdk"
-_MISSING_SDK_ERROR_RE = r"requires the 'github-copilot-sdk' package"
+_COPILOT_EXTRA_RE = r"omnigent\[copilot\]|microsoft-copilot-sdk"
+_MISSING_SDK_ERROR_RE = r"requires the 'microsoft-copilot-sdk' package"
 
 # Makes `copilot` unimportable in every Python process the launcher spawns, like an
 # install without the `copilot` extra, while the test venv itself keeps the SDK.
@@ -86,7 +86,7 @@ def test_help_lists_copilot_under_harnesses() -> None:
     # Extras-gated harnesses (cursor) are hidden from the roster until their SDK
     # is importable; only assert the row when the Copilot SDK is installed.
     if importlib.util.find_spec("copilot") is None:
-        pytest.skip("github-copilot-sdk is not installed")
+        pytest.skip("microsoft-copilot-sdk is not installed")
 
     output, exit_code = _run_cli("--help")
 

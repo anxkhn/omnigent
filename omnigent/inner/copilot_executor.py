@@ -1,6 +1,6 @@
-"""CopilotExecutor: run agents through the GitHub Copilot SDK (``github-copilot-sdk``).
+"""CopilotExecutor: run agents through the Microsoft Copilot SDK (``microsoft-copilot-sdk``).
 
-Drives GitHub Copilot via :mod:`copilot` (the ``github-copilot-sdk`` package) —
+Drives GitHub Copilot via :mod:`copilot` (the ``microsoft-copilot-sdk`` package) —
 one persistent :class:`copilot.CopilotClient` + :class:`copilot.CopilotSession`
 per Omnigent conversation, created once and reused turn to turn. Each
 ``run_turn`` issues one ``session.send_and_wait`` and translates the session's
@@ -15,15 +15,15 @@ bridged into Copilot **in-process** via the SDK's ``tools``: each
 :class:`~omnigent.inner.executor.ToolSpec` becomes a :class:`copilot.Tool`
 whose async ``handler`` routes back to the executor's ``_tool_executor`` — the
 same pattern the claude-sdk / cursor harnesses use. So a Copilot agent can call
-``sys_*``, orchestrate sub-agents, and respect policies, i.e. full first-party
-parity. Unlike cursor's daemon-thread bridge, the Copilot SDK awaits tool
+``sys_*`` and orchestrate sub-agents through Omnigent's policy checks.
+Unlike cursor's daemon-thread bridge, the Copilot SDK awaits tool
 handlers *in its own event loop* (``CopilotSession._execute_tool_and_respond``),
 so the bridged handler is a plain coroutine that ``await``\\s ``_tool_executor``
 directly — no ``run_coroutine_threadsafe`` hop.
 
 Native tools — Copilot's built-in ``create`` / ``view`` / ``edit`` / ``bash`` run
-*inside* the SDK rather than through Omnigent's bridged-tool dispatch. They are
-gated through a two-stage check inside the SDK ``on_permission_request`` handler
+*inside* the SDK rather than through Omnigent's bridged-tool dispatch. Permission
+requests surfaced by the runtime pass through ``permissions.on_request``
 (:meth:`CopilotExecutor._on_permission_request`, parity with the cursor harness):
 
 1. **Policy hard-deny**: if the policy evaluator returns ``POLICY_ACTION_DENY``
@@ -32,12 +32,14 @@ gated through a two-stage check inside the SDK ``on_permission_request`` handler
 2. **User elicitation**: for any other outcome (ALLOW, ASK, or no evaluator
    wired), ``_elicitation_handler`` is invoked so the user can approve or
    reject from the web-UI approval card. If no handler is wired (single-process
-   / pre-turn paths) the call is approved, preserving prior behavior.
+   / pre-turn paths) the call is approved, unless managed settings require
+   human approval.
 
 Native tool calls still leave no ``function_call`` item in the persisted
 transcript — only the streamed narration is recorded — so an ``on:[tool_call]``
 guardrail won't *see* them as items, but the policy IS evaluated for them at
-permission time. Bridged ``sys_*`` tools are gated + recorded server-side via
+permission time. Runtime-auto-approved calls do not reach this handler.
+Bridged ``sys_*`` tools are gated + recorded server-side via
 ``_tool_executor`` (and registered ``skip_permission=True``, so they never reach
 the permission handler).
 
@@ -45,7 +47,7 @@ Auth: a **GitHub token** that carries Copilot access — a fine-grained PAT with
 the "Copilot Requests" permission, or an OAuth token from the GitHub CLI (``gh``)
 / Copilot CLI app. Resolved from a spec ``api_key`` or the ambient
 ``COPILOT_GITHUB_TOKEN`` / ``GH_TOKEN`` / ``GITHUB_TOKEN`` (the same precedence
-the bundled CLI uses). Classic ``ghp_`` tokens are not accepted by Copilot.
+the Copilot CLI uses). Classic ``ghp_`` tokens are not accepted by Copilot.
 
 With a :class:`CopilotGatewayConfig`, the session instead uses the SDK's
 bring-your-own-provider mode against the Databricks Unity Gateway: each model is
@@ -55,10 +57,10 @@ A :class:`CopilotProviderConfig` does the same for any Anthropic- or
 OpenAI-compatible endpoint (a LiteLLM proxy, OpenRouter, a local server).
 
 Requirements:
-    The ``github-copilot-sdk`` package must be installed (it bundles the
-    Copilot CLI binary it drives as a backing server). Installed via the
-    ``copilot`` extra; imported lazily so a missing install surfaces as a
-    request-time error, not an app-boot crash.
+    The ``microsoft-copilot-sdk`` package must be installed. It provides (or
+    downloads on first use) the Copilot CLI runtime, spawned here over stdio.
+    Installed via the ``copilot`` extra; imported lazily so a missing install
+    surfaces as a request-time error, not an app-boot crash.
 """
 
 from __future__ import annotations
@@ -74,7 +76,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias
 
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
@@ -99,6 +101,17 @@ from .executor import (
 )
 from .sandbox import reject_unsupported_harness_sandbox
 
+if TYPE_CHECKING:
+    from copilot import (
+        ClientGitHubOptions,
+        PermissionRequest,
+        PermissionRequestResult,
+        SessionGitHubOptions,
+        SessionInferenceOptions,
+        SystemMessageConfig,
+    )
+    from copilot.session import PermissionInvocation
+
 logger = logging.getLogger(__name__)
 
 # Omnigent's bridged-tool callback: (tool_name, args) -> awaitable result.
@@ -117,7 +130,7 @@ GITHUB_TOKEN_ENV_VARS = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
 # pins the two spellings equal.
 COPILOT_HOST_ENV_VAR = "COPILOT_GH_HOST"
 
-# The user's ambient host, captured before we ever write the var ourselves.
+# The user's ambient host at process startup.
 _AMBIENT_HOST = os.environ.get(COPILOT_HOST_ENV_VAR) or None
 
 # Upper bound (seconds) on one ``send_and_wait``. The SDK default is 60s, far
@@ -197,10 +210,14 @@ def _gateway_wire_model(model: str) -> str:
     return re.sub(r"^databricks/", "", model, flags=re.IGNORECASE)
 
 
+# Stable BYOK provider name referenced by SDK 2 ``ProviderModelConfig`` and ``default_provider``.
+_GATEWAY_PROVIDER_NAME = "databricks"
+
+
 def gateway_provider_config(
     gateway: CopilotGatewayConfig, model: str, bearer_token: str
 ) -> dict[str, object]:
-    """Build the SDK ``ProviderConfig`` that sends *model* to its gateway surface.
+    """Build the SDK ``NamedProviderConfig`` that sends *model* to its gateway surface.
 
     Claude models use the Anthropic Messages surface, GPT and Responses-only
     families the Codex Responses surface, and every other model MLflow chat
@@ -209,7 +226,7 @@ def gateway_provider_config(
     :param gateway: The gateway transport.
     :param model: Gateway model id, e.g. ``"databricks-claude-sonnet-4-6"``.
     :param bearer_token: A freshly minted workspace bearer token.
-    :returns: A ``ProviderConfig`` mapping for ``create_session(provider=...)``.
+    :returns: A ``NamedProviderConfig`` mapping for ``inference.providers``.
     """
     from omnigent.databricks_ai_gateway import (
         COPILOT_AGENT,
@@ -225,15 +242,21 @@ def gateway_provider_config(
     surface = databricks_pi_surface_for_model(model)
     provider: dict[str, object]
     if surface is DatabricksPiSurface.ANTHROPIC:
-        provider = {"type": "anthropic", "base_url": gateway.base_url("anthropic")}
+        provider = {
+            "name": _GATEWAY_PROVIDER_NAME,
+            "type": "anthropic",
+            "base_url": gateway.base_url("anthropic"),
+        }
     elif surface is DatabricksPiSurface.RESPONSES:
         provider = {
+            "name": _GATEWAY_PROVIDER_NAME,
             "type": "openai",
             "wire_api": "responses",
             "base_url": gateway.base_url("openai"),
         }
     else:
         provider = {
+            "name": _GATEWAY_PROVIDER_NAME,
             "type": "openai",
             "wire_api": "completions",
             "base_url": gateway.base_url("mlflow"),
@@ -245,6 +268,25 @@ def gateway_provider_config(
         client_surface=harness_client_surface(),
     )
     return provider
+
+
+def _gateway_session_github() -> SessionGitHubOptions:
+    """Disable Copilot API (CAPI) models so BYOK gateway models are used exclusively."""
+    return {"capi": {"enabled": False}}
+
+
+def _gateway_session_inference(
+    provider: dict[str, object],
+    model: str,
+    reasoning_effort: str | None,
+) -> SessionInferenceOptions:
+    """Build SDK 2 ``inference`` options for a gateway or compatible provider."""
+    return {
+        "reasoning_effort": reasoning_effort or None,  # type: ignore[typeddict-item]
+        "providers": [provider],  # type: ignore[list-item]
+        "models": [{"id": model, "provider": str(provider["name"])}],
+        "default_provider": str(provider["name"]),
+    }
 
 
 _DATABRICKS_TOKEN_SOURCE = "the Databricks gateway"
@@ -316,7 +358,7 @@ def _resolve_reasoning_effort(config: ExecutorConfig | None) -> str | None:
     The runtime adapter threads a web ``/reasoning`` pick into
     ``config.extra["reasoning_effort"]`` (see
     :class:`~omnigent.runtime.harnesses._executor_adapter.ExecutorAdapter`).
-    The Copilot SDK exposes it only as ``create_session(reasoning_effort=...)``,
+    The Copilot SDK exposes it only as ``create_session(inference=...)``,
     so like the model it is fixed at session creation (a change recreates the
     session in :meth:`run_turn`). ``None`` lets the model use its default.
 
@@ -467,6 +509,8 @@ class _CopilotSessionState:
 
     client: object | None = None
     session: _CopilotSession | None = None
+    # Set once torn down, so a startup still in flight discards what it builds.
+    closed: bool = False
     system_prompt: str | None = None
     model: str | None = None
     reasoning_effort: str | None = None
@@ -656,12 +700,12 @@ class CopilotExecutor(Executor):
 
     async def _on_permission_request(
         self,
-        request: object,
-        _invocation: dict[str, str],
-    ) -> object:
+        request: PermissionRequest,
+        _invocation: PermissionInvocation,
+    ) -> PermissionRequestResult:
         """Gate a Copilot NATIVE-tool permission request through policy + elicitation.
 
-        Installed as ``create_session(on_permission_request=...)``. The SDK awaits
+        Installed as ``create_session(permissions=...)``. The SDK awaits
         this in its own event loop, so it ``await``\\s ``_policy_evaluator`` and
         ``_elicitation_handler`` directly (no thread hop). Only Copilot's built-in
         tools (``bash`` / ``edit`` / ``view`` / ``create`` / ``url``) reach here;
@@ -677,8 +721,7 @@ class CopilotExecutor(Executor):
         2. **User elicitation**: for any other outcome (ALLOW, ASK, or no
            evaluator wired), invoke ``_elicitation_handler`` so the user can
            approve or reject from the web-UI card. When no handler is wired
-           (single-process / pre-turn paths) the call is approved by default,
-           preserving prior behavior.
+           (single-process / pre-turn paths), managed approval requests are denied.
         """
         from copilot.rpc import (  # lazy: optional dependency
             PermissionDecisionApproveOnce,
@@ -704,7 +747,14 @@ class CopilotExecutor(Executor):
             approved = await handler(name, args)
             if not approved:
                 return PermissionDecisionReject(feedback="Denied via Omnigent approval UI")
+            return PermissionDecisionApproveOnce(approved_interactively=True)
 
+        # No human to ask: never auto-approve what managed settings require a
+        # person to approve (the SDK's ``approve_all`` refuses these too).
+        if _invocation.get("managed_settings_enabled", False) or (
+            getattr(request, "managed_approval_required", False) is True
+        ):
+            return PermissionDecisionReject(feedback="Managed approval required")
         return PermissionDecisionApproveOnce()
 
     async def _ensure_session(
@@ -718,19 +768,19 @@ class CopilotExecutor(Executor):
         """Start the SDK client and create the session if not already live.
 
         On any bring-up failure the partially-started client is stopped before
-        propagating, so a bad token / launch error can't orphan the bundled
+        propagating, so a bad token / launch error can't orphan the Copilot
         CLI subprocess.
         """
         if state.session is not None:
             return
         try:
-            from copilot import CopilotClient
+            from copilot import CopilotClient, RuntimeConnection
         except ImportError as exc:
             from omnigent.onboarding.copilot_auth import COPILOT_EXTRA
             from omnigent.onboarding.extra_install import extra_install_display
 
             raise ImportError(
-                "CopilotExecutor requires the 'github-copilot-sdk' package. "
+                "CopilotExecutor requires the 'microsoft-copilot-sdk' package. "
                 f"Install it with: {extra_install_display(COPILOT_EXTRA)}"
             ) from exc
 
@@ -738,17 +788,8 @@ class CopilotExecutor(Executor):
         # must be absolute"), and a spec / os_env can hand us a relative cwd
         # (e.g. ``.``), so always resolve to an absolute path.
         cwd = os.path.abspath(self._cwd or os.getcwd())
-        # A GHE hostname reaches the bundled CLI only as an env var; the SDK has
-        # no host parameter. Set it in our own environment rather than passing
-        # ``env=`` — the SDK inherits ``os.environ`` only when ``env`` is None,
-        # so handing it a dict would strip everything else from the subprocess.
-        # Assign both ways so a hostless executor can't inherit a host another
-        # one left behind.
-        if self._github_host:
-            os.environ[COPILOT_HOST_ENV_VAR] = self._github_host
-        else:
-            os.environ.pop(COPILOT_HOST_ENV_VAR, None)
         provider: dict[str, object] | None = None
+        client_github: ClientGitHubOptions
         if self._gateway is not None or self._provider is not None:
             if model is None:
                 raise ValueError(
@@ -760,46 +801,64 @@ class CopilotExecutor(Executor):
                 )
             provider = await self._byok_provider_config(model)
             state.provider_config = provider
+            if state.closed:
+                return
             state.token_minted_at = time.monotonic()
-            client = CopilotClient(
-                working_directory=cwd, log_level="error", use_logged_in_user=False
-            )
+            client_github = {"use_logged_in_user": False}
         else:
-            client = CopilotClient(
-                github_token=self._github_token,
-                working_directory=cwd,
-                log_level="error",
-            )
+            client_github = {"token": self._github_token}
+
+        client_kwargs: dict[str, Any] = {  # type: ignore[explicit-any]
+            "mode": "coding-agent",
+            "runtime": RuntimeConnection.for_spawned_stdio(
+                working_directory=cwd, env=_runtime_env(self._github_host)
+            ),
+            "github": client_github,
+            "observability": {"log_level": "error"},
+        }
+
+        # SDK 2 defaults to in-process hosting, but this harness needs a child env
+        # and cwd. Construction may download the runtime, so keep it off the loop.
+        client = await asyncio.to_thread(CopilotClient, **client_kwargs)
+        if state.closed:
+            return
         try:
-            # ``start()`` is inside the try: it spawns the bundled Copilot CLI
+            # ``start()`` is inside the try: it spawns the Copilot CLI
             # subprocess *before* connecting/verifying, and the SDK's own error
             # path re-raises without terminating that subprocess — only
             # ``client.stop()`` reaps it. So a start failure (bad token, version
             # skew) must still hit ``_safe_stop`` below, or it orphans the CLI.
             await client.start()
+            if state.closed:
+                await _safe_stop(client)
+                return
             # ``append`` keeps Copilot's own operating instructions (how to use
             # its built-in tools) and layers the Omnigent agent's system prompt
             # on top — a ``replace`` would strip the tool-use guidance the model
             # relies on. ``None`` when the spec carries no system prompt.
-            system_message = (
+            system_message: SystemMessageConfig | None = (
                 {"mode": "append", "content": system_prompt} if system_prompt else None
             )
             session_options: dict[str, Any] = {  # type: ignore[explicit-any]
                 "model": model,
-                "streaming": True,
                 "system_message": system_message,
-                "tools": self._make_tools(tools) or None,
-                "on_permission_request": self._on_permission_request,
                 "working_directory": cwd,
-                "reasoning_effort": reasoning_effort or None,
+                "permissions": {"on_request": self._on_permission_request},
+                "events": {"streaming": True},
+                "tools": {"definitions": self._make_tools(tools) or None},
+                "inference": {"reasoning_effort": reasoning_effort or None},
             }
             if provider is not None:
-                # ``provider`` matches the SDK's ``ProviderConfig`` TypedDict, which
-                # lives in the optional dependency.
-                gateway_client: Any = client  # type: ignore[explicit-any]
-                session = await gateway_client.create_session(**session_options, provider=provider)
-            else:
-                session = await client.create_session(**session_options)
+                assert model is not None
+                session_options["github"] = _gateway_session_github()
+                session_options["inference"] = _gateway_session_inference(
+                    provider, model, reasoning_effort
+                )
+            session = await client.create_session(**session_options)
+            if state.closed:
+                await _safe_stop(session)
+                await _safe_stop(client)
+                return
         except BaseException:
             await _safe_stop(client)
             raise
@@ -820,7 +879,7 @@ class CopilotExecutor(Executor):
             source="the Copilot model provider",
             fix="check the provider's api_key or auth_command and retry",
         )
-        return provider.provider_config(token)
+        return {"name": "compatible", **provider.provider_config(token)}
 
     async def _refresh_gateway_token(self, state: _CopilotSessionState, model: str) -> None:
         """Re-mint an aged gateway or provider bearer and resume the session with it.
@@ -836,12 +895,23 @@ class CopilotExecutor(Executor):
             return
         client: Any = state.client  # type: ignore[explicit-any]
         provider = await self._byok_provider_config(model)
-        if provider != state.provider_config:
-            # A static key re-mints to the same bearer and needs no resume.
-            state.session = await client.resume_session(
-                state.session.session_id, **state.session_options, provider=provider
-            )
-            state.provider_config = provider
+        if state.closed or state.session is None:
+            return
+        if provider == state.provider_config:
+            state.token_minted_at = time.monotonic()
+            return
+        resume_options = dict(state.session_options)
+        resume_options["github"] = _gateway_session_github()
+        resume_options["inference"] = _gateway_session_inference(
+            provider, model, state.reasoning_effort
+        )
+        resumed = await client.resume_session(state.session.session_id, **resume_options)
+        if state.closed:
+            await _safe_stop(resumed)
+            return
+        state.session = resumed
+        state.session_options = resume_options
+        state.provider_config = provider
         state.token_minted_at = time.monotonic()
 
     async def run_turn(
@@ -888,8 +958,15 @@ class CopilotExecutor(Executor):
             if model is not None:
                 await self._refresh_gateway_token(state, model)
         except Exception as exc:  # noqa: BLE001 — surfaced as ExecutorError (CancelledError propagates)
-            await self.close_session(session_key)
+            if state.closed:
+                return
+            # Drop only this turn's state; an interrupt may have installed a replacement.
+            if self._session_states.get(session_key) is state:
+                del self._session_states[session_key]
+            await self._close_state(state)
             yield ExecutorError(message=f"Failed to start copilot-sdk session: {exc}")
+            return
+        if state.closed or state.session is None:
             return
 
         prompt = _build_copilot_prompt(messages, is_first_turn=is_first_turn)
@@ -1097,6 +1174,7 @@ class CopilotExecutor(Executor):
         yield TurnComplete(response=final, usage=usage)
 
     async def _close_state(self, state: _CopilotSessionState) -> None:
+        state.closed = True
         if state.session is not None:
             await _safe_stop(state.session)
             state.session = None
@@ -1115,7 +1193,7 @@ class CopilotExecutor(Executor):
         if state is None:
             return False
         # Best-effort SDK abort first, to cleanly cancel the in-flight turn on
-        # the bundled CLI *before* teardown. ``session.abort()`` is the SDK's
+        # the CLI *before* teardown. ``session.abort()`` is the SDK's
         # blessed cancel (it keeps the session valid), so it stops the next
         # ``stop()`` from racing a live generation — which can orphan the CLI's
         # tool subprocesses or dump a post-cancel stream. Mirrors pi / claude-sdk.
@@ -1147,6 +1225,16 @@ class CopilotExecutor(Executor):
 # ---------------------------------------------------------------------------
 
 
+def _runtime_env(github_host: str | None) -> dict[str, str]:
+    """Return a copy of ``os.environ`` for the CLI with the GHE host set or cleared."""
+    env = os.environ.copy()
+    if github_host:
+        env[COPILOT_HOST_ENV_VAR] = github_host
+    else:
+        env.pop(COPILOT_HOST_ENV_VAR, None)
+    return env
+
+
 def _ambient_github_token(host: str | None = None) -> str | None:
     """Return an ambient GitHub token: env vars first, then the ``gh`` CLI login.
 
@@ -1171,10 +1259,8 @@ def _ambient_github_token(host: str | None = None) -> str | None:
 def _configured_github_host() -> str | None:
     """Return the configured GHE hostname: env var first, then the config block.
 
-    Reads the *ambient* env var captured at import, not the live one — the
-    executor writes ``COPILOT_HOST_ENV_VAR`` to hand the host to the bundled CLI,
-    and reading that back would let one executor's host leak into a later
-    hostless one.
+    Reads the *ambient* env var captured at import, so a later change to the
+    process env cannot leak into a hostless executor.
     """
     from omnigent.onboarding.copilot_auth import copilot_github_host
 
@@ -1389,7 +1475,7 @@ def _finalize_usage(acc: dict[str, int]) -> dict[str, Any] | None:  # type: igno
 async def _safe_stop(obj: Any) -> None:  # type: ignore[explicit-any]
     """Best-effort async teardown of a ``copilot`` client / session.
 
-    :class:`copilot.CopilotClient` exposes ``stop()`` (terminates the bundled
+    :class:`copilot.CopilotClient` exposes ``stop()`` (terminates the spawned
     CLI subprocess it launched); :class:`copilot.CopilotSession` exposes
     ``disconnect()``. Prefer ``stop`` then ``disconnect``; a teardown failure
     must not mask the original error or leave the closer raising.

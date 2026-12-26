@@ -1507,7 +1507,7 @@ def _copilot_gate(installed: bool) -> dict[str, object]:
 
     return {
         "copilot": _ExtrasGatedHarness(
-            "Copilot", "github-copilot-sdk", "copilot", lambda: installed
+            "Copilot", "microsoft-copilot-sdk", "copilot", lambda: installed
         )
     }
 
@@ -1555,7 +1555,7 @@ def test_copilot_command_without_sdk_names_the_extra_instead_of_launching(
 
     assert result.exit_code != 0
     dispatch.assert_not_called()
-    assert "Copilot's SDK (github-copilot-sdk) isn't installed" in result.output
+    assert "Copilot's SDK (microsoft-copilot-sdk) isn't installed" in result.output
     assert "uv tool install --force 'omnigent[databricks,copilot]'" in result.output
     assert "setup" in result.output
 
@@ -1577,7 +1577,7 @@ def test_copilot_command_without_sdk_is_rejected_even_with_a_remote_server(
     result, dispatch = _invoke_bundled_agent_command(monkeypatch, launch)
 
     assert result.exit_code != 0
-    assert "Copilot's SDK (github-copilot-sdk) isn't installed" in result.output
+    assert "Copilot's SDK (microsoft-copilot-sdk) isn't installed" in result.output
     dispatch.assert_not_called()
 
 

@@ -1947,7 +1947,7 @@ class _ExtrasGatedHarness:
     """A harness command whose SDK ships as an optional pip extra.
 
     :param label: Display name, e.g. ``"Copilot"``.
-    :param sdk: SDK distribution name, e.g. ``"github-copilot-sdk"``.
+    :param sdk: SDK distribution name, e.g. ``"microsoft-copilot-sdk"``.
     :param extra: The pip extra that installs it, e.g. ``"copilot"``.
     :param installed: Whether the SDK is importable (``find_spec``, no heavy import).
     """
@@ -1969,7 +1969,7 @@ def _extras_gated_harnesses() -> dict[str, _ExtrasGatedHarness]:
 
     return {
         "copilot": _ExtrasGatedHarness(
-            "Copilot", "github-copilot-sdk", COPILOT_EXTRA, copilot_sdk_installed
+            "Copilot", "microsoft-copilot-sdk", COPILOT_EXTRA, copilot_sdk_installed
         ),
         "cursor": _ExtrasGatedHarness("Cursor", "cursor-sdk", CURSOR_EXTRA, cursor_sdk_installed),
     }
