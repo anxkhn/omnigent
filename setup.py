@@ -16,6 +16,9 @@ wheel alongside the rest of the package.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import subprocess
 import sys
 import time
@@ -29,6 +32,23 @@ from setuptools.command.sdist import sdist
 _REPO_ROOT = Path(__file__).resolve().parent
 _MINIMUM_NODE_VERSION = (22, 13, 0)
 _MINIMUM_NODE_VERSION_TEXT = ".".join(str(part) for part in _MINIMUM_NODE_VERSION)
+_WEB_UI_STAMP_FILENAME = ".build-stamp.json"
+_WEB_UI_ROOT_INPUTS = ("package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml")
+_WEB_UI_WALK_PRUNE_DIRS = frozenset(
+    {
+        ".cache",
+        ".git",
+        ".pnpm-store",
+        ".turbo",
+        ".vite",
+        "__pycache__",
+        "build",
+        "coverage",
+        "dist",
+        "node_modules",
+        "storybook-static",
+    }
+)
 
 
 def _space_preview_assets_module() -> ModuleType:
@@ -197,10 +217,13 @@ class _GenerateBuildInfo(build_py):
           crawls against the public registry and hits the 600s
           timeout — 10 wasted minutes per ``uv sync`` for a bundle
           those jobs never serve. They set this env var to opt out.
-        - Skip if the bundle already exists, UNLESS
+        - Skip if the bundle already exists AND its recorded frontend
+          input fingerprint matches the current inputs, UNLESS
           ``OMNIGENT_BUILD_WEB_UI=1`` forces a rebuild. This keeps
-          repeat ``uv sync`` fast for backend devs (build once, reuse)
-          while letting release builds force a fresh bundle.
+          repeat ``uv sync`` fast for backend devs (build once, reuse
+          while ``web/`` and workspace manifests are unchanged) while
+          automatically rebuilding after a checkout/pull changes the
+          frontend and letting release builds force a fresh bundle.
         - Otherwise the build MUST succeed: a Node.js older than 22.13
           (or absent), a missing pnpm, or a failing ``pnpm install`` /
           ``pnpm --filter web run build`` aborts the install with an
@@ -222,12 +245,13 @@ class _GenerateBuildInfo(build_py):
             (or absent), pnpm is not on PATH (and corepack can't supply
             it), or the web UI build fails, and no skip condition applies.
         """
-        import os
         import shutil
 
-        root = Path(__file__).resolve().parent
+        root = _REPO_ROOT
         web_src = root / "web"
-        bundle = root / "omnigent" / "server" / "static" / "web-ui" / "index.html"
+        bundle_dir = root / "omnigent" / "server" / "static" / "web-ui"
+        bundle = bundle_dir / "index.html"
+        stamp_path = bundle_dir / _WEB_UI_STAMP_FILENAME
 
         if not (web_src / "package.json").is_file():
             return
@@ -241,7 +265,12 @@ class _GenerateBuildInfo(build_py):
             "true",
             "yes",
         )
-        if bundle.is_file() and not force:
+        current_fingerprint = _web_ui_input_fingerprint(root)
+        if (
+            bundle.is_file()
+            and not force
+            and _read_web_ui_stamp(stamp_path) == current_fingerprint
+        ):
             return
         # pnpm 11.15.1 requires Node 22.13 and is stricter than Vite 8 and
         # oxlint. Enforce the effective toolchain floor before invoking pnpm.
@@ -309,6 +338,8 @@ class _GenerateBuildInfo(build_py):
                 "without the web UI (API-only server), set "
                 "OMNIGENT_SKIP_WEB_UI=true."
             ) from exc
+        if bundle.is_file():
+            _write_web_ui_stamp(stamp_path, current_fingerprint, _git_sha(root))
 
     def _write_build_info(self) -> None:
         """Write ``omnigent/_build_info.py`` into the source tree.
@@ -416,7 +447,98 @@ def _subprocess_failure_details(exc: BaseException) -> str:
     return details
 
 
-def _git_sha() -> str:
+def _web_ui_input_paths(root: Path) -> list[str]:
+    """Return sorted repo-relative POSIX paths of frontend build inputs."""
+    if (root / ".git").exists():
+        try:
+            result = subprocess.run(
+                [
+                    "git",
+                    "ls-files",
+                    "-z",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    "--",
+                    *_WEB_UI_ROOT_INPUTS,
+                    "web",
+                ],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                timeout=30,
+            )
+        except (subprocess.SubprocessError, OSError):
+            pass
+        else:
+            raw = result.stdout.decode("utf-8", errors="surrogateescape")
+            paths = {entry for entry in raw.split("\0") if entry}
+            for name in _WEB_UI_ROOT_INPUTS:
+                if (root / name).is_file():
+                    paths.add(name)
+            return sorted(paths)
+    return _walk_web_ui_inputs(root)
+
+
+def _walk_web_ui_inputs(root: Path) -> list[str]:
+    """Walk frontend inputs without git, pruning generated directories."""
+    paths: list[str] = [name for name in _WEB_UI_ROOT_INPUTS if (root / name).is_file()]
+    web_src = root / "web"
+    if web_src.is_dir():
+        for dirpath, dirnames, filenames in os.walk(web_src):
+            dirnames[:] = sorted(d for d in dirnames if d not in _WEB_UI_WALK_PRUNE_DIRS)
+            current_dir = Path(dirpath)
+            for filename in sorted(filenames):
+                paths.append((current_dir / filename).relative_to(root).as_posix())
+    return sorted(set(paths))
+
+
+def _web_ui_input_fingerprint(root: Path) -> str:
+    """Compute a SHA-256 content fingerprint across frontend build inputs."""
+    digest = hashlib.sha256()
+    for rel_path in _web_ui_input_paths(root):
+        full_path = root / rel_path
+        rel_bytes = rel_path.encode("utf-8", errors="surrogateescape")
+        if full_path.is_symlink():
+            target = str(full_path.readlink()).encode("utf-8", errors="surrogateescape")
+            digest.update(b"L\0")
+            digest.update(rel_bytes)
+            digest.update(b"\0")
+            digest.update(f"{len(target)}\0".encode("ascii"))
+            digest.update(target)
+            if full_path.is_file():
+                data = full_path.read_bytes()
+                digest.update(f"\0{len(data)}\0".encode("ascii"))
+                digest.update(data)
+        elif full_path.is_file():
+            data = full_path.read_bytes()
+            digest.update(b"F\0")
+            digest.update(rel_bytes)
+            digest.update(b"\0")
+            digest.update(f"{len(data)}\0".encode("ascii"))
+            digest.update(data)
+    return digest.hexdigest()
+
+
+def _read_web_ui_stamp(stamp_path: Path) -> str | None:
+    """Return the fingerprint stored in the web UI stamp file, or ``None``."""
+    try:
+        payload = json.loads(stamp_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    fingerprint = payload.get("fingerprint")
+    return fingerprint if isinstance(fingerprint, str) and fingerprint else None
+
+
+def _write_web_ui_stamp(stamp_path: Path, fingerprint: str, commit: str) -> None:
+    """Write the web UI build stamp alongside the freshly built bundle."""
+    payload = {"commit": commit, "fingerprint": fingerprint}
+    stamp_path.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _git_sha(root: Path | None = None) -> str:
     """Return the current Git HEAD SHA, or empty string on failure.
 
     Empty-string fallback is intentional: when this is run inside a
@@ -432,6 +554,7 @@ def _git_sha() -> str:
     try:
         result = subprocess.run(
             ["git", "rev-parse", "HEAD"],
+            cwd=root or _REPO_ROOT,
             check=True,
             capture_output=True,
             text=True,
