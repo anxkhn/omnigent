@@ -653,6 +653,7 @@ describe("Composer @-file-mention browser (native sessions)", () => {
     sessions.searchHits = [sessionRow("s_readme", "readme cleanup")];
     renderWithTooltips(<Composer {...composerProps()} />);
     type("@readme");
+    expect(screen.getByTestId("file-mention-menu").parentElement).toHaveClass("z-20");
     // Before the debounced search returns, the file is the top, highlighted row.
     expect(screen.getByTestId("file-mention-item-0")).toHaveAttribute("data-active", "true");
     await waitFor(() =>

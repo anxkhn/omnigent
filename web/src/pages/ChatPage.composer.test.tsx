@@ -4849,7 +4849,7 @@ describe("Composer shared visible controls", () => {
     act(() => textarea().focus());
     expect(trayRegion()).toBeInTheDocument();
     await user.keyboard("/");
-    expect(screen.getByTestId("slash-command-menu")).toBeInTheDocument();
+    expect(screen.getByTestId("slash-command-menu")).toHaveClass("z-20");
     expect(trayRegion()).not.toBeInTheDocument();
 
     // And the ring takes it from the slash menu.

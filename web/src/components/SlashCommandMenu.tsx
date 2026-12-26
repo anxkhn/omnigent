@@ -13,6 +13,7 @@ import { Link } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { ABOVE_COMPOSER } from "@/pages/chatLayout";
 import { ComposerFloatingTray } from "./ComposerFloatingTray";
 import { MobileMenuGlassSurface } from "./MobileMenuGlassSurface";
 
@@ -669,7 +670,10 @@ function McpServerMenu({
     <div
       data-testid="mcp-server-menu"
       onMouseDown={(event) => event.preventDefault()}
-      className="menu-surface mobile-menu-glass absolute bottom-full left-0 z-30 mb-2 w-[28rem] max-w-[calc(100vw-24px)] overflow-hidden rounded-[16px] border border-border bg-popover p-2 shadow-menu"
+      className={cn(
+        "menu-surface mobile-menu-glass absolute left-0 w-[28rem] max-w-[calc(100vw-24px)] overflow-hidden rounded-[16px] border border-border bg-popover p-2 shadow-menu",
+        ABOVE_COMPOSER,
+      )}
     >
       <MobileMenuGlassSurface />
       <div className="px-2 py-1">
@@ -959,7 +963,7 @@ export function SlashCommandMenu({
         data-testid="slash-command-menu"
         className={
           placement === "above"
-            ? "bottom-full mb-2 overflow-hidden"
+            ? `${ABOVE_COMPOSER} overflow-hidden`
             : "top-11 flex max-h-[calc(100%-2.75rem)] flex-col overflow-hidden"
         }
       >

@@ -6,6 +6,7 @@ import { useEffect, useRef } from "react";
 import { ComposerFloatingTray } from "@/components/ComposerFloatingTray";
 import type { ModelArgumentRow } from "@/lib/modelArgument";
 import { cn } from "@/lib/utils";
+import { ABOVE_COMPOSER } from "@/pages/chatLayout";
 
 /** The id of row `index` in the list `listId`, for the input's aria-activedescendant. */
 export function slashModelOptionId(listId: string, index: number): string {
@@ -41,7 +42,7 @@ export function SlashModelMenu({
   return (
     <ComposerFloatingTray
       data-testid="slash-model-menu"
-      className="bottom-full mb-2 overflow-hidden"
+      className={`${ABOVE_COMPOSER} overflow-hidden`}
     >
       <span role="status" className="sr-only">
         {rows.length === 1 ? "1 model matches" : `${rows.length} models match`}

@@ -6,6 +6,7 @@ import { ComposerFloatingTray } from "@/components/ComposerFloatingTray";
 import { isKeyOwningOverlayOpen } from "@/lib/hotkeys";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { getSessionContextBreakdown } from "@/lib/sessionsApi";
+import { ABOVE_COMPOSER } from "@/pages/chatLayout";
 import { ComposerContextBreakdown } from "./ComposerContextBreakdown";
 import { CONTEXT_TRAY_ID } from "./ComposerContextRing";
 
@@ -96,7 +97,7 @@ export function ComposerContextTray({
       aria-labelledby={titleId}
       data-escape-owner=""
       data-testid="composer-context-tray"
-      className="bottom-full mb-2 overflow-hidden px-4 pt-2.5 pb-3"
+      className={`${ABOVE_COMPOSER} overflow-hidden px-4 pt-2.5 pb-3`}
     >
       <div className="max-h-[min(30rem,60vh)] min-h-0 overflow-y-auto">
         <div className="mb-2 flex items-center justify-between gap-2">

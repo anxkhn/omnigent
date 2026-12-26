@@ -10,6 +10,7 @@ import {
   PlusIcon,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { ABOVE_COMPOSER } from "@/pages/chatLayout";
 import { MobileMenuGlassSurface } from "./MobileMenuGlassSurface";
 import type { WorkspaceFile } from "@/hooks/useWorkspaceChangedFiles";
 import type { SessionMenuView } from "@/hooks/useMentionBrowser";
@@ -104,10 +105,10 @@ export function FileMentionMenu({
   return (
     <div
       className={cn(
-        "absolute left-0 z-30 flex gap-2",
+        "absolute left-0 flex gap-2",
         placement === "above"
-          ? "bottom-full mb-2 items-end"
-          : "top-11 max-h-[calc(100%-2.75rem)] items-stretch",
+          ? `${ABOVE_COMPOSER} items-end`
+          : "top-11 z-30 max-h-[calc(100%-2.75rem)] items-stretch",
       )}
     >
       <div
