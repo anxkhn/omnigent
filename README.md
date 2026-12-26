@@ -602,7 +602,9 @@ ignored with a warning, so `inherit: false` with an invalid `allow` allows only
 `omnigent`; an unreadable `config.yaml` inherits everything. Your own Claude
 and Codex configuration files are not modified, and project
 `.omnigent/config.yaml` files cannot change this setting. Per-harness keys are
-`claude-native`, `claude-sdk` (or `claude`), `codex-native`, and `codex`.
+`claude-native`, `claude-sdk` (or `claude`), `codex-native`, `codex`, `pi-native`, and `pi`.
+For Pi, this limits the Claude Code, Codex, and Cursor servers Omnigent adds to a
+session; servers in your own Pi `mcp.json` still load.
 Claude plugin MCP servers cannot be allowlisted by name, so strict mode blocks
 them. Codex plugin MCP servers are not discovered, so strict mode does not
 disable them.

@@ -4474,6 +4474,15 @@ def test_provider_launch_adds_host_mcp_servers(
     }
     assert (global_dir / "mcp.json").read_text(encoding="utf-8") == user_config
 
+    config_home = tmp_path / "config"
+    config_home.mkdir()
+    (config_home / "config.yaml").write_text(
+        "harness: {pi-native: {mcp: {inherit: false}}}\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(config_home))
+    creds.pi_native_provider_launch(agent_dir, provider, pi_env={"HOME": str(tmp_path)})
+    assert (agent_dir / "mcp.json").resolve() == (global_dir / "mcp.json").resolve()
+
 
 @pytest.mark.parametrize("kind", ["key", "gateway"])
 @pytest.mark.parametrize("duplicate_tiers", [False, True])

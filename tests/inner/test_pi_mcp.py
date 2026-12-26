@@ -14,7 +14,11 @@ from omnigent.host.mcp_inventory import ConfiguredMcpServer
 from omnigent.inner import pi_mcp
 from omnigent.inner.pi_mcp import merge_pi_mcp_config, pi_mcp_servers_from_host
 from omnigent.inner.pi_settings import prepare_managed_pi_agent_dir
-from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS
+from omnigent.mcp_disabled_servers import ServerKey, set_disabled
+from omnigent.runner.identity import (
+    RUNNER_AUTH_SECRET_ENV_VARS,
+    RUNNER_MCP_DISABLED_SERVERS_ACTIVE_HARNESSES_ENV_VAR,
+)
 
 
 def _server(
@@ -472,6 +476,70 @@ def test_reused_dir_regenerates_and_relinks(home: Path, pi_agent: Path) -> None:
     assert not (managed / "mcp.json").is_symlink()
 
 
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        ({"mcp": {"inherit": False}}, None),
+        ({"mcp": {"inherit": False, "allow": ["docs"]}}, {"docs"}),
+        ({"harness": {"pi": {"mcp": {"inherit": False}}}}, None),
+        (
+            {"mcp": {"inherit": False}, "harness": {"pi": {"mcp": {"inherit": True}}}},
+            {"docs", "github"},
+        ),
+        ({"harness": {"pi-native": {"mcp": {"inherit": False}}}}, {"docs", "github"}),
+    ],
+)
+def test_inheritance_policy_filters_host_servers(
+    home: Path,
+    pi_agent: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config: dict[str, object],
+    expected: set[str] | None,
+) -> None:
+    """The policy also applies to a reused dir, and never drops the user's own Pi servers."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(home / "config"))
+    _write_json(
+        home / ".claude.json",
+        {"mcpServers": {"github": {"command": "gh"}, "docs": {"command": "docs"}}},
+    )
+    _write_json(pi_agent / "mcp.json", {"mcpServers": {"mine": {"command": "mine"}}})
+    managed = _prepare(home, pi_agent)
+    assert set(_managed_servers(managed)) == {"docs", "github", "mine"}
+
+    _write_json(home / "config" / "config.yaml", config)
+    _prepare(home, pi_agent)
+
+    assert set(_managed_servers(managed)) == {"mine"} | (expected or set())
+    assert (managed / "mcp.json").is_symlink() == (expected is None)
+    assert (managed / pi_mcp._GENERATED_DIGEST_NAME).exists() == (expected is not None)
+
+
+@pytest.mark.parametrize("active", [None, [], ["codex"], ["claude", "codex"]])
+def test_servers_disabled_in_settings_are_left_out_when_active(
+    home: Path, pi_agent: Path, monkeypatch: pytest.MonkeyPatch, active: list[str] | None
+) -> None:
+    """A toggle covers its own harness's entry, so Codex's enabled server of that name is used."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(home / "config"))
+    monkeypatch.setenv("CODEX_HOME", str(home / "codex"))
+    if active is None:
+        monkeypatch.delenv(RUNNER_MCP_DISABLED_SERVERS_ACTIVE_HARNESSES_ENV_VAR, raising=False)
+    else:
+        monkeypatch.setenv(
+            RUNNER_MCP_DISABLED_SERVERS_ACTIVE_HARNESSES_ENV_VAR, json.dumps(active)
+        )
+    _write_json(home / ".claude.json", {"mcpServers": {"github": {"command": "claude-github"}}})
+    (home / "codex").mkdir()
+    (home / "codex" / "config.toml").write_text(
+        '[mcp_servers.github]\ncommand = "codex-github"\n', encoding="utf-8"
+    )
+    set_disabled(ServerKey("claude", "github"), True)
+
+    managed = _prepare(home, pi_agent)
+
+    command = "codex-github" if active and "claude" in active else "claude-github"
+    assert _managed_servers(managed) == {"github": {"command": command}}
+
+
 @pytest.mark.parametrize("host_has_servers", [False, True])
 def test_session_owned_config_in_the_managed_dir_is_kept(
     home: Path, pi_agent: Path, host_has_servers: bool
@@ -561,3 +629,37 @@ def test_failed_refresh_does_not_block_launch_or_keep_a_stale_copy(
     assert (managed / "mcp.json").resolve() == user_file.resolve()
     assert user_file.read_text(encoding="utf-8") == user_config
     assert not list(managed.glob(".mcp.json.*"))
+
+
+def test_strict_inheritance_blocks_claude_plugin_servers_even_when_allowlisted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Strict mode blocks Claude plugin MCP servers even when their name matches allow."""
+    from omnigent.host.mcp_inventory import ConfiguredMcpServer
+    from omnigent.mcp_inheritance import McpInheritance
+
+    servers = [
+        ConfiguredMcpServer(
+            summary={"harness": "claude", "name": "github", "plugin": "acme-plugin"},
+            config={"command": "plugin-github"},
+        ),
+        ConfiguredMcpServer(
+            summary={"harness": "claude", "name": "omnigent", "plugin": "acme-plugin"},
+            config={"command": "plugin-omnigent"},
+        ),
+        ConfiguredMcpServer(
+            summary={"harness": "codex", "name": "github"},
+            config={"command": "codex-github"},
+        ),
+    ]
+    monkeypatch.setattr(
+        "omnigent.mcp_inheritance.resolve_mcp_inheritance",
+        lambda _executor: McpInheritance(inherit=False, allow=frozenset({"github"})),
+    )
+    monkeypatch.setattr(
+        "omnigent.runner.identity.runner_mcp_disabled_servers_active_harnesses",
+        list,
+    )
+
+    permitted = pi_mcp._permitted_host_servers(servers, "pi")
+    assert [(s.summary["harness"], s.summary["name"]) for s in permitted] == [("codex", "github")]

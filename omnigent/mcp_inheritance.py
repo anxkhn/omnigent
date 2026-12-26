@@ -1,8 +1,9 @@
-"""User-configured MCP inheritance for Omnigent-launched Claude and Codex sessions.
+"""User-configured MCP inheritance for Omnigent-launched Claude, Codex and Pi sessions.
 
 ``mcp: {inherit: false, allow: [names]}`` in the user config, optionally refined
 per harness under ``harness.<id>.mcp``, keeps a launched session from loading the
-MCP servers configured for the CLI it wraps. Omnigent's own ``omnigent`` server
+MCP servers configured for the CLI it wraps, and a managed Pi session from being
+given the host's Claude, Codex and Cursor servers. Omnigent's own ``omnigent`` server
 is always allowed. Project configuration cannot change this setting.
 """
 

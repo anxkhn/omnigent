@@ -136,6 +136,7 @@ def prepare_managed_pi_agent_dir(
     overlay: Mapping[str, object] | None = None,
     global_agent_dir: Path | None = None,
     pi_env: Mapping[str, str] | None = None,
+    executor: str = "pi",
 ) -> None:
     """
     Seed a managed ``PI_CODING_AGENT_DIR`` with the user's global Pi settings.
@@ -163,6 +164,7 @@ def prepare_managed_pi_agent_dir(
         :data:`DEFAULT_PI_AGENT_DIR`.
     :param pi_env: Environment the Pi process will receive, used to resolve host
         MCP placeholders; defaults to ``os.environ``.
+    :param executor: Canonical harness id whose MCP inheritance setting applies.
     """
     agent_root = global_agent_dir if global_agent_dir is not None else DEFAULT_PI_AGENT_DIR
     agent_root = Path(os.path.abspath(agent_root.expanduser()))
@@ -193,4 +195,4 @@ def prepare_managed_pi_agent_dir(
     _symlink_agent_resources(managed_dir, agent_root)
     from omnigent.inner.pi_mcp import sync_managed_pi_mcp_config
 
-    sync_managed_pi_mcp_config(managed_dir, agent_root, pi_env)
+    sync_managed_pi_mcp_config(managed_dir, agent_root, pi_env, executor=executor)

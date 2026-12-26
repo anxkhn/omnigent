@@ -4,6 +4,8 @@ Pi reads user-level servers from ``mcp.json`` in its agent dir. A managed agent
 dir links the user's file; when the host inventory (Claude Code, Codex, Cursor)
 knows servers that file lacks, the managed dir gets a merged copy instead. The
 user's own entries win on a name clash, and their agent dir is never written.
+The MCP inheritance setting and the disabled-server toggles limit which host servers
+are added; the user's own Pi file is not filtered.
 """
 
 from __future__ import annotations
@@ -242,6 +244,38 @@ def _host_mcp_servers() -> list[ConfiguredMcpServer]:
     return configured_mcp_servers()
 
 
+def _permitted_host_servers(
+    servers: Iterable[ConfiguredMcpServer], executor: str
+) -> list[ConfiguredMcpServer]:
+    """Drop servers the inheritance setting or an active disabled-server toggle excludes."""
+    from omnigent.mcp_disabled_servers import read_disabled_servers
+    from omnigent.mcp_inheritance import resolve_mcp_inheritance
+    from omnigent.runner.identity import runner_mcp_disabled_servers_active_harnesses
+
+    inheritance = resolve_mcp_inheritance(executor)
+    active_harnesses = runner_mcp_disabled_servers_active_harnesses() or []
+    disabled = {
+        (key.harness, key.server, key.plugin)
+        for key in (read_disabled_servers() if active_harnesses else ())
+        if key.harness in active_harnesses
+    }
+    return [
+        server
+        for server in servers
+        if (
+            inheritance.inherit
+            or (
+                server.summary.get("plugin") is None and inheritance.allows(server.summary["name"])
+            )
+        )
+        and (
+            server.summary.get("managed") == "true"
+            or (server.summary["harness"], server.summary["name"], server.summary.get("plugin"))
+            not in disabled
+        )
+    ]
+
+
 def _read_user_config(path: Path) -> dict[str, object] | None:
     """Return the user's Pi MCP config (``{}`` when absent), or ``None`` when unusable."""
     try:
@@ -340,10 +374,15 @@ def _restore_user_link(target: Path, source: Path, digest: Path) -> None:
 
 
 def sync_managed_pi_mcp_config(
-    managed_dir: Path, agent_root: Path, pi_env: Mapping[str, str] | None = None
+    managed_dir: Path,
+    agent_root: Path,
+    pi_env: Mapping[str, str] | None = None,
+    *,
+    executor: str,
 ) -> None:
     """Give a managed Pi agent dir the host's MCP servers alongside the user's own.
 
+    *executor* (``"pi"`` or ``"pi-native"``) selects the MCP inheritance setting.
     An ``mcp.json`` that Pi or the user wrote in the managed dir is kept as is.
     Failures are logged and never block a Pi launch.
     """
@@ -359,7 +398,10 @@ def sync_managed_pi_mcp_config(
             None
             if user_config is None
             else merge_pi_mcp_config(
-                user_config, pi_mcp_servers_from_host(_host_mcp_servers(), pi_env)
+                user_config,
+                pi_mcp_servers_from_host(
+                    _permitted_host_servers(_host_mcp_servers(), executor), pi_env
+                ),
             )
         )
         if merged is None:

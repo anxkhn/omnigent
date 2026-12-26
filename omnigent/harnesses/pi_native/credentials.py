@@ -2100,6 +2100,7 @@ def pi_native_provider_launch(
         if global_agent_dir is not None
         else global_pi_agent_dir(),
         pi_env=pi_env,
+        executor="pi-native",
     )
     env = {PI_CODING_AGENT_DIR_ENV_VAR: str(agent_dir)}
     if os.name == "posix" and any(
