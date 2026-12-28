@@ -253,3 +253,79 @@ async def test_file_and_comment_ids_remain_single_segments(tool: str, identifier
     else:
         assert calls == []
         assert "id must contain" in result
+
+
+async def test_session_send_handles_http_202_rejected_event_reply() -> None:
+    """HTTP 202 with rejected=true must return an error and clear subagent_work tracking."""
+    from omnigent.runner import subagent_work
+    from omnigent.runner.tool_dispatch import (
+        _rejected_event_reason,
+        _send_to_existing_session,
+        _send_to_in_flight_child,
+    )
+
+    assert (
+        _rejected_event_reason(
+            httpx.Response(202, json={"queued": True, "rejected": True, "reason": "host offline"})
+        )
+        == "host offline"
+    )
+    assert (
+        _rejected_event_reason(httpx.Response(202, json={"queued": True, "rejected": True}))
+        == "message rejected before harness started"
+    )
+    assert _rejected_event_reason(httpx.Response(202, json={"queued": True})) is None
+    assert _rejected_event_reason(httpx.Response(202, text="not-json")) is None
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events"):
+            return httpx.Response(
+                202,
+                json={
+                    "queued": True,
+                    "item_id": "item_1",
+                    "rejected": True,
+                    "reason": "The host for this session is offline.",
+                },
+            )
+        if request.method == "GET" and request.url.path == "/v1/sessions/child_existing":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "child_existing",
+                    "title": "Worker",
+                    "agent_name": "worker",
+                    "status": "idle",
+                    "parent_session_id": "conv_parent",
+                    "labels": {"omnigent.parent_session_id": "conv_parent"},
+                },
+            )
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(
+        base_url="https://server.example", transport=httpx.MockTransport(respond)
+    ) as client:
+        in_flight_result = await _send_to_in_flight_child(
+            "child_inflight",
+            "nudge",
+            server_client=client,
+            conversation_id="conv_parent",
+            agent="worker",
+            title="Worker",
+            child_display_title="Worker",
+            wrapper_label=None,
+        )
+        assert in_flight_result.startswith("Error: failed to steer in-flight sub-agent")
+        assert "The host for this session is offline." in in_flight_result
+        assert subagent_work.get_subagent_work("child_inflight") is None
+
+        existing_result = await _send_to_existing_session(
+            "child_existing",
+            "continue",
+            server_client=client,
+            conversation_id="conv_parent",
+            publish_event=None,
+        )
+        assert existing_result.startswith("Error: failed to send message to child:")
+        assert "The host for this session is offline." in existing_result
+        assert subagent_work.get_subagent_work("child_existing") is None
