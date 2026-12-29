@@ -2519,3 +2519,30 @@ async def test_the_route_turn_hook_declines_the_static_table_off_gateway(
     assert refreshed is not None
     assert refreshed.model_override is None, refreshed.model_override
     assert not refreshed.labels.get(ROUTING_DECISION_LABEL_KEY)
+
+
+async def test_native_smart_routing_dispatch_never_calls_native_pane_harness_on_event_loop(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """Smart-routing dispatch reuses the off-loop native harness instead of blocking the loop."""
+    import threading
+
+    child, conv_store = await _native_child(client, db_uri, agent_name="routing-child-offloop")
+    loop_thread_id = threading.get_ident()
+    on_loop_calls: list[bool] = []
+    real_native_pane_harness = orchestration_module._native_pane_harness
+
+    def _recording_native_pane_harness(*args: Any, **kwargs: Any) -> str | None:
+        on_loop_calls.append(threading.get_ident() == loop_thread_id)
+        return real_native_pane_harness(*args, **kwargs)
+
+    with patch.object(
+        orchestration_module, "_native_pane_harness", side_effect=_recording_native_pane_harness
+    ):
+        await _dispatch_native_turn(child, conv_store, model=ROUTED_MODEL)
+
+    assert on_loop_calls, "expected _native_pane_harness to be called during native turn dispatch"
+    assert on_loop_calls == [False], (
+        f"expected one off-loop _native_pane_harness call, got on_loop={on_loop_calls}"
+    )
