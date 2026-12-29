@@ -689,6 +689,43 @@ def test_usage_update_sets_context_window() -> None:
     assert ex.max_context_tokens() == 200000
 
 
+def test_usage_update_tracks_context_tokens_and_resets_with_session() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._active_model = "system.ai.claude-haiku-4-5"
+
+    ex._handle_session_update({"sessionUpdate": "usage_update", "used": 45000, "size": 200000})
+    assert ex.max_context_tokens() == 200000
+    assert ex._usage_with_active_model({}) == {
+        "context_tokens": 45000,
+        "model": "system.ai.claude-haiku-4-5",
+    }
+    assert ex._usage_with_active_model(
+        {"usage": {"inputTokens": 100, "outputTokens": 20}}
+    ) == {
+        "input_tokens": 100,
+        "output_tokens": 20,
+        "context_tokens": 45000,
+        "model": "system.ai.claude-haiku-4-5",
+    }
+
+    # Zero is a valid context occupancy; bools, negatives, and non-ints are ignored.
+    ex._handle_session_update({"sessionUpdate": "usage_update", "used": 0, "size": True})
+    assert ex.max_context_tokens() == 200000
+    assert ex._usage_with_active_model({}) == {
+        "context_tokens": 0,
+        "model": "system.ai.claude-haiku-4-5",
+    }
+    for bad_used in (True, -1, "45000", None):
+        ex._handle_session_update({"sessionUpdate": "usage_update", "used": bad_used})
+    assert ex._usage_with_active_model({}) == {
+        "context_tokens": 0,
+        "model": "system.ai.claude-haiku-4-5",
+    }
+
+    ex._reset_session_state()
+    assert ex._usage_with_active_model({}) is None
+
+
 def test_usage_maps_cached_reads_to_the_canonical_key() -> None:
     """
     ``cachedReadTokens`` surfaces as its own ``cache_read_input_tokens``.

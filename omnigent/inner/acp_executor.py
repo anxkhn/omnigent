@@ -1074,9 +1074,11 @@ class AcpExecutor(Executor):
         self._tool_owners: dict[str, str] = {}
         self._tool_owner_collisions: set[str] = set()
 
-        # Context-window size (tokens) reported via ``usage_update``; surfaced by
-        # :meth:`max_context_tokens` so the UI context meter fills.
+        # Context-window size and current fill (tokens) reported via ``usage_update``;
+        # ``_context_window`` backs :meth:`max_context_tokens`, and ``_context_tokens``
+        # attaches to ``TurnComplete.usage["context_tokens"]``.
         self._context_window: int | None = None
+        self._context_tokens: int | None = None
 
         # Bridges the ExecutorAdapter installs (by attribute) so the agent's
         # mid-turn ``session/request_permission`` routes through Omnigent's
@@ -2188,6 +2190,11 @@ class AcpExecutor(Executor):
         :returns: The usage dict (with ``model`` when known), or ``None``.
         """
         usage = self._usage_from_result(result)
+        if self._context_tokens is not None:
+            if usage is None:
+                usage = {"context_tokens": self._context_tokens}
+            elif "context_tokens" not in usage:
+                usage["context_tokens"] = self._context_tokens
         if usage is not None and self._active_model and "model" not in usage:
             usage["model"] = self._active_model
         return usage
@@ -2225,6 +2232,7 @@ class AcpExecutor(Executor):
         self._initial_model = None
         self._system_prompt_sent = False
         self._advertised_models = None
+        self._context_tokens = None
         self._tool_names.clear()
         self._tool_inputs.clear()
         self._tool_identities.clear()
@@ -2441,8 +2449,11 @@ class AcpExecutor(Executor):
                 )
         elif update_type == _UPDATE_USAGE:
             size = update.get("size")
-            if isinstance(size, int) and size > 0:
+            if isinstance(size, int) and not isinstance(size, bool) and size > 0:
                 self._context_window = size
+            used = update.get("used")
+            if isinstance(used, int) and not isinstance(used, bool) and used >= 0:
+                self._context_tokens = used
 
         elif update_type == _UPDATE_CONFIG_OPTION:
             self._note_config_options(update.get("configOptions"))
@@ -2838,7 +2849,7 @@ class AcpExecutor(Executor):
                     yield ExecutorError(message=error_msg, retryable=True)
                     return
                 result = response.get("result", {}) if isinstance(response, dict) else {}
-                usage = self._usage_with_active_model(result) if isinstance(result, dict) else None
+                usage = self._usage_with_active_model(result if isinstance(result, dict) else {})
                 # In-process every turn; the runner posts only a list the server lacks.
                 if self._advertised_models is not None:
                     yield ModelOptionsReported(models=self._model_options())

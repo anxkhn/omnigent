@@ -288,9 +288,11 @@ class GooseExecutor(Executor):
         self._image_supported: bool = False
         self._system_prompt_sent: bool = False
 
-        # Context-window size (tokens) reported by Goose's ``usage_update``;
-        # surfaced via :meth:`max_context_tokens` so the UI context meter fills.
+        # Context-window size and current fill (tokens) reported by Goose's
+        # ``usage_update``; surfaced via :meth:`max_context_tokens` and
+        # ``TurnComplete.usage["context_tokens"]``.
         self._context_window: int | None = None
+        self._context_tokens: int | None = None
 
         # Bridges the ExecutorAdapter installs so Goose's mid-turn
         # ``session/request_permission`` routes through Omnigent's TOOL_CALL
@@ -320,6 +322,7 @@ class GooseExecutor(Executor):
         self._system_prompt_sent = False
         self._initialized = False
         self._image_supported = False
+        self._context_tokens = None
 
     async def _start_process(self) -> None:
         """Start ``goose acp`` as an asyncio subprocess.
@@ -1094,6 +1097,16 @@ class GooseExecutor(Executor):
             out["total_tokens"] = usage["totalTokens"]
         return out or None
 
+    def _usage_for_turn(self, result: _AcpJsonObject) -> dict[str, int] | None:
+        """Return turn usage from ``result``, enriched with ``usage_update.used``."""
+        usage = self._usage_from_result(result)
+        if self._context_tokens is not None:
+            if usage is None:
+                usage = {"context_tokens": self._context_tokens}
+            elif "context_tokens" not in usage:
+                usage["context_tokens"] = self._context_tokens
+        return usage
+
     async def interrupt_session(self, session_key: str) -> bool:  # noqa: ARG002
         """Interrupt a running Goose turn, making the web Stop button functional.
 
@@ -1286,6 +1299,7 @@ class GooseExecutor(Executor):
                     logger.exception("goose process response retrieval failed")
                     self._session_id = None
                     self._system_prompt_sent = False
+                    self._context_tokens = None
                     yield ExecutorError(message=f"goose process error: {exc}", retryable=True)
                     return
                 if "error" in response:
@@ -1293,10 +1307,11 @@ class GooseExecutor(Executor):
                     if "Session not found" in error_msg:
                         self._session_id = None
                         self._system_prompt_sent = False
+                        self._context_tokens = None
                     yield ExecutorError(message=error_msg, retryable=True)
                     return
                 result = response.get("result", {}) if isinstance(response, dict) else {}
-                usage = self._usage_from_result(result) if isinstance(result, dict) else None
+                usage = self._usage_for_turn(result if isinstance(result, dict) else {})
                 yield TurnComplete(response="".join(accumulated_text), usage=usage)
                 return
 
@@ -1322,8 +1337,11 @@ class GooseExecutor(Executor):
                         yield TextChunk(text=text)
                 elif update_type == _UPDATE_USAGE:
                     size = update.get("size")
-                    if isinstance(size, int) and size > 0:
+                    if isinstance(size, int) and not isinstance(size, bool) and size > 0:
                         self._context_window = size
+                    used = update.get("used")
+                    if isinstance(used, int) and not isinstance(used, bool) and used >= 0:
+                        self._context_tokens = used
                 elif update_type == _UPDATE_TOOL_CALL:
                     logger.debug("goose tool_call: %s", update.get("title", "tool_call"))
                 elif update_type == _UPDATE_TOOL_CALL_UPDATE:

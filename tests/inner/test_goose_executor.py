@@ -1357,8 +1357,75 @@ async def test_run_turn_tracks_context_window_from_usage_update() -> None:
             )
 
     executor._send = fake_send  # type: ignore[method-assign]
-    [e async for e in executor.run_turn([{"role": "user", "content": "hi"}], [], "")]
+    events = [e async for e in executor.run_turn([{"role": "user", "content": "hi"}], [], "")]
     assert executor.max_context_tokens() == 200000
+    completes = [e for e in events if isinstance(e, TurnComplete)]
+    assert len(completes) == 1
+    assert completes[0].usage == {"context_tokens": 5}
+
+
+@pytest.mark.asyncio
+async def test_run_turn_merges_context_tokens_with_result_usage_and_resets() -> None:
+    executor = GooseExecutor()
+    executor._initialized = True
+    executor._session_id = "s"
+    executor._proc = MagicMock()
+    executor._proc.returncode = None
+    loop = asyncio.get_event_loop()
+
+    async def fake_send(msg: dict) -> None:
+        if msg.get("method") == "session/prompt":
+            rid = msg["id"]
+            await executor._queue.put(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "update": {"sessionUpdate": "usage_update", "used": 45000, "size": 200000}
+                    },
+                }
+            )
+            await executor._queue.put(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "update": {"sessionUpdate": "usage_update", "used": True, "size": True}
+                    },
+                }
+            )
+            await executor._queue.put(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"update": {"sessionUpdate": "usage_update", "used": -5}},
+                }
+            )
+            loop.call_soon(
+                lambda: executor._pending[rid].set_result(
+                    {
+                        "id": rid,
+                        "result": {
+                            "stopReason": "end_turn",
+                            "usage": {"inputTokens": 100, "outputTokens": 20},
+                        },
+                    }
+                )
+            )
+
+    executor._send = fake_send  # type: ignore[method-assign]
+    events = [e async for e in executor.run_turn([{"role": "user", "content": "hi"}], [], "")]
+    completes = [e for e in events if isinstance(e, TurnComplete)]
+    assert len(completes) == 1
+    assert completes[0].usage == {
+        "input_tokens": 100,
+        "output_tokens": 20,
+        "context_tokens": 45000,
+    }
+    assert executor.max_context_tokens() == 200000
+
+    executor._reset_process_state()
+    assert executor._usage_for_turn({}) is None
 
 
 # ---------------------------------------------------------------------------
