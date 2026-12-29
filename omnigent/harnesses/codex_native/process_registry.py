@@ -25,6 +25,9 @@ _logger = logging.getLogger(__name__)
 _REGISTRY_FILE = "process-registry.json"
 _OWNER_LOCK_DIR = "process-owners"
 _TAG_ARG_PREFIX = "omnigent_crash_teardown_tag="
+_SIGTERM_GRACE_SECONDS = 1.5
+_SIGKILL_GRACE_SECONDS = 0.5
+_REAP_POLL_INTERVAL_SECONDS = 0.05
 
 
 @dataclass(frozen=True)
@@ -218,6 +221,19 @@ def reconcile_codex_native_process_registry(*, registry_path: Path | None = None
                 survivors.append(entry)
                 continue
             if not matches_entry:
+                # If the group leader exited while tagged members still survive in
+                # the recorded pgid, verify ownership via the teardown tag before
+                # signaling so a reused leaderless pgid is never killed.
+                if entry.pid == entry.pgid and not _pid_alive(entry.pid):
+                    group_matches = _leaderless_group_matches_entry(entry)
+                    if group_matches is None:
+                        survivors.append(entry)
+                        continue
+                    if group_matches:
+                        if not _terminate_process_group(entry, leader_exited=True):
+                            survivors.append(entry)
+                            continue
+                        _reap_tmux_session(entry.tmux_session_name)
                 continue
             if not _terminate_process_group(entry):
                 survivors.append(entry)
@@ -438,8 +454,94 @@ def _process_cmdline(pid: int) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
-def _terminate_process_group(entry: CodexNativeProcessEntry) -> bool:
-    if not _process_group_matches_entry(entry):
+def _live_pgid_members(pgid: int) -> list[tuple[int, str]] | None:
+    if os.name != "posix" or pgid <= 1:
+        return []
+    try:
+        proc = subprocess.run(
+            ["ps", "-axww", "-o", "pid=,pgid=,state=,command="],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    members: list[tuple[int, str]] = []
+    for line in proc.stdout.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 3:
+            continue
+        pid_text, pgid_text, state = parts[0], parts[1], parts[2]
+        command = parts[3] if len(parts) == 4 else ""
+        try:
+            member_pid, member_pgid = int(pid_text), int(pgid_text)
+        except ValueError:
+            continue
+        if member_pgid != pgid:
+            continue
+        if state[:1] in {"Z", "X"}:
+            continue
+        members.append((member_pid, command))
+    return members
+
+
+def _leaderless_group_matches_entry(entry: CodexNativeProcessEntry) -> bool | None:
+    if os.name != "posix" or entry.pgid <= 1 or entry.pgid == os.getpgrp():
+        return False
+    try:
+        os.killpg(entry.pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+    members = _live_pgid_members(entry.pgid)
+    if members is None:
+        return None
+    needle = codex_native_session_tag_cmdline_arg(entry.session_tag)
+    return any(needle in command for _, command in members)
+
+
+def _pgid_alive(pgid: int) -> bool:
+    if os.name != "posix" or pgid <= 1:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        members = _live_pgid_members(pgid)
+        return True if members is None else bool(members)
+    except OSError:
+        return False
+    members = _live_pgid_members(pgid)
+    return True if members is None else bool(members)
+
+
+def _wait_for_pgid_exit(pgid: int, timeout_s: float) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while _pgid_alive(pgid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(_REAP_POLL_INTERVAL_SECONDS)
+    return True
+
+
+def _terminate_process_group(
+    entry: CodexNativeProcessEntry, *, leader_exited: bool = False
+) -> bool:
+    if leader_exited:
+        if os.name != "posix" or entry.pgid <= 1 or entry.pid != entry.pgid:
+            return False
+        if entry.pgid == os.getpgrp():
+            return False
+    elif not _process_group_matches_entry(entry):
         return False
     try:
         os.killpg(entry.pgid, signal.SIGTERM)
@@ -447,7 +549,15 @@ def _terminate_process_group(entry: CodexNativeProcessEntry) -> bool:
         return True
     except (PermissionError, OSError):
         return False
-    return True
+    if _wait_for_pgid_exit(entry.pgid, _SIGTERM_GRACE_SECONDS):
+        return True
+    try:
+        os.killpg(entry.pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True
+    except (PermissionError, OSError):
+        return False
+    return _wait_for_pgid_exit(entry.pgid, _SIGKILL_GRACE_SECONDS)
 
 
 def _process_group_matches_entry(entry: CodexNativeProcessEntry) -> bool:

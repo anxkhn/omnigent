@@ -3029,7 +3029,7 @@ class CodexNativeAppServer:
             policy_hook_registered = True
         self.policy_hook_registered = policy_hook_registered
         if self.reconcile_process_registry:
-            reconcile_codex_native_process_registry()
+            await asyncio.to_thread(reconcile_codex_native_process_registry)
         # Off the loop: sqlite reads plus, only when a lease is found, one
         # machine-wide ps scan.
         await asyncio.to_thread(

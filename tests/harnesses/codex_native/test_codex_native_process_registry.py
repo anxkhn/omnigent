@@ -23,6 +23,7 @@ from tests._helpers.polling import poll_until
 fcntl = pytest.importorskip("fcntl")
 _REAL_PROCESS_START_IDENTITY = registry._process_start_identity
 _REAL_PROCESS_GROUP_MATCHES_ENTRY = registry._process_group_matches_entry
+_REAL_PGID_ALIVE = registry._pgid_alive
 
 
 @pytest.fixture(autouse=True)
@@ -30,6 +31,7 @@ def _fake_processes_have_no_kernel_identity(monkeypatch) -> None:
     """Keep synthetic PID fixtures independent of processes on the test host."""
     monkeypatch.setattr(registry, "_process_start_identity", lambda _pid: None)
     monkeypatch.setattr(registry, "_process_group_matches_entry", lambda _entry: True)
+    monkeypatch.setattr(registry, "_pgid_alive", lambda _pgid: False)
 
 
 def _registry_payload(path: Path) -> list[dict[str, object]]:
@@ -217,6 +219,7 @@ def test_reconciliation_reaps_real_process_after_argv0_marker_is_lost(
         "_process_group_matches_entry",
         _REAL_PROCESS_GROUP_MATCHES_ENTRY,
     )
+    monkeypatch.setattr(registry, "_pgid_alive", _REAL_PGID_ALIVE)
     path = tmp_path / "registry.json"
     sleeper = "import time; time.sleep(300)"
     wrapper = (
@@ -250,6 +253,223 @@ def test_reconciliation_reaps_real_process_after_argv0_marker_is_lost(
             victim.kill()
         with contextlib.suppress(Exception):
             victim.wait(timeout=5.0)
+
+
+def test_reconciliation_escalates_sigkill_for_real_sigterm_ignoring_process(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A process that ignores SIGTERM is escalated to SIGKILL before dropping its entry."""
+    monkeypatch.setattr(registry, "_process_start_identity", _REAL_PROCESS_START_IDENTITY)
+    monkeypatch.setattr(
+        registry, "_process_group_matches_entry", _REAL_PROCESS_GROUP_MATCHES_ENTRY
+    )
+    monkeypatch.setattr(registry, "_pgid_alive", _REAL_PGID_ALIVE)
+    path = tmp_path / "registry.json"
+    tag = "codex-native-sigterm-ignored"
+    victim = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "print('READY', flush=True); time.sleep(30)",
+            registry.codex_native_session_tag_cmdline_arg(tag),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        assert victim.stdout is not None and victim.stdout.readline().strip() == "READY"
+        registry.register_codex_native_process(
+            pid=victim.pid,
+            pgid=victim.pid,
+            session_tag=tag,
+            owner_lock_path=None,
+            registry_path=path,
+        )
+
+        registry.reconcile_codex_native_process_registry(registry_path=path)
+
+        victim.wait(timeout=5.0)
+        assert _registry_payload(path) == []
+    finally:
+        if victim.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(victim.pid, signal.SIGKILL)
+            with contextlib.suppress(Exception):
+                victim.wait(timeout=5.0)
+
+
+def test_reconciliation_reaps_surviving_group_member_after_leader_exits(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A surviving tagged child in the recorded pgid is reaped after the group leader exits."""
+    monkeypatch.setattr(registry, "_process_start_identity", _REAL_PROCESS_START_IDENTITY)
+    monkeypatch.setattr(
+        registry, "_process_group_matches_entry", _REAL_PROCESS_GROUP_MATCHES_ENTRY
+    )
+    monkeypatch.setattr(registry, "_pgid_alive", _REAL_PGID_ALIVE)
+    path = tmp_path / "registry.json"
+    tag = "codex-native-dead-leader"
+    tag_arg = registry.codex_native_session_tag_cmdline_arg(tag)
+    leader = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import subprocess, sys; "
+            f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)', "
+            f"{tag_arg!r}]); "
+            "print(p.pid, flush=True)",
+            tag_arg,
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    grandchild_pid: int | None = None
+    leader_pgid = leader.pid
+    try:
+        assert leader.stdout is not None
+        grandchild_pid = int(leader.stdout.readline().strip())
+        registry.register_codex_native_process(
+            pid=leader.pid,
+            pgid=leader_pgid,
+            session_tag=tag,
+            owner_lock_path=None,
+            registry_path=path,
+        )
+        leader.wait(timeout=5.0)
+        assert not registry._pid_alive(leader.pid)
+        assert registry._pid_alive(grandchild_pid)
+
+        registry.reconcile_codex_native_process_registry(registry_path=path)
+
+        poll_until(lambda: _process_has_exited(grandchild_pid), timeout_s=5.0, interval_s=0.05)
+        assert _registry_payload(path) == []
+    finally:
+        if grandchild_pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(grandchild_pid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(leader_pgid, signal.SIGKILL)
+
+
+def test_reconciliation_skips_unrelated_leaderless_pgid(tmp_path: Path, monkeypatch) -> None:
+    """A stale entry with a dead leader never kills an unrelated surviving process group."""
+    path = tmp_path / "registry.json"
+    registry.register_codex_native_process(
+        pid=456,
+        pgid=456,
+        tmux_session_name="omnigent-codex-unrelated",
+        session_tag="tag-original",
+        owner_lock_path=None,
+        registry_path=path,
+    )
+    killed: list[tuple[int, signal.Signals]] = []
+    killed_tmux: list[str] = []
+    monkeypatch.setattr(registry, "_pid_alive", lambda _pid: False)
+    monkeypatch.setattr(
+        registry, "_live_pgid_members", lambda pgid: [(999, "python unrelated.py")]
+    )
+    monkeypatch.setattr(
+        registry.os,
+        "killpg",
+        lambda pgid, sig: killed.append((pgid, sig)) if sig != 0 else None,
+    )
+    monkeypatch.setattr(registry, "_kill_tmux_session", lambda name: killed_tmux.append(name))
+
+    registry.reconcile_codex_native_process_registry(registry_path=path)
+
+    assert killed == []
+    assert killed_tmux == []
+    assert _registry_payload(path) == []
+
+
+def test_reconciliation_retains_entry_when_pgid_inspection_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Failed process-table inspection retains the entry instead of dropping or killing it."""
+    path = tmp_path / "registry.json"
+    registry.register_codex_native_process(
+        pid=456,
+        pgid=456,
+        session_tag="tag-unknown",
+        owner_lock_path=None,
+        registry_path=path,
+    )
+    killed: list[tuple[int, signal.Signals]] = []
+    monkeypatch.setattr(registry, "_pid_alive", lambda _pid: False)
+    monkeypatch.setattr(registry, "_live_pgid_members", lambda _pgid: None)
+    monkeypatch.setattr(
+        registry.os,
+        "killpg",
+        lambda pgid, sig: killed.append((pgid, sig)) if sig != 0 else None,
+    )
+
+    registry.reconcile_codex_native_process_registry(registry_path=path)
+
+    assert killed == []
+    assert [entry["session_tag"] for entry in _registry_payload(path)] == ["tag-unknown"]
+
+
+def test_reconciliation_escalates_sigkill_when_child_ignores_sigterm(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """When the leader exits on SIGTERM but a child ignores it, SIGKILL reaps the group."""
+    monkeypatch.setattr(registry, "_process_start_identity", _REAL_PROCESS_START_IDENTITY)
+    monkeypatch.setattr(
+        registry, "_process_group_matches_entry", _REAL_PROCESS_GROUP_MATCHES_ENTRY
+    )
+    monkeypatch.setattr(registry, "_pgid_alive", _REAL_PGID_ALIVE)
+    monkeypatch.setattr(registry, "_SIGTERM_GRACE_SECONDS", 0.3)
+    path = tmp_path / "registry.json"
+    tag = "codex-native-child-ignores-sigterm"
+    child_code = (
+        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "print('CHILD_READY', flush=True); time.sleep(30)"
+    )
+    leader = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import subprocess, sys, time; "
+            f"p = subprocess.Popen([sys.executable, '-c', {child_code!r}], "
+            "stdout=subprocess.PIPE, text=True); "
+            "assert p.stdout.readline().strip() == 'CHILD_READY'; "
+            "print(p.pid, flush=True); time.sleep(30)",
+            registry.codex_native_session_tag_cmdline_arg(tag),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    child_pid: int | None = None
+    leader_pgid = leader.pid
+    try:
+        assert leader.stdout is not None
+        child_pid = int(leader.stdout.readline().strip())
+        registry.register_codex_native_process(
+            pid=leader.pid,
+            pgid=leader_pgid,
+            session_tag=tag,
+            owner_lock_path=None,
+            registry_path=path,
+        )
+
+        registry.reconcile_codex_native_process_registry(registry_path=path)
+
+        leader.wait(timeout=5.0)
+        poll_until(lambda: _process_has_exited(child_pid), timeout_s=5.0, interval_s=0.05)
+        assert _registry_payload(path) == []
+    finally:
+        if child_pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(child_pid, signal.SIGKILL)
+        if leader.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(leader_pgid, signal.SIGKILL)
+            with contextlib.suppress(Exception):
+                leader.wait(timeout=5.0)
 
 
 _MODEL_PROBE_LAUNCHER = """
@@ -317,6 +537,7 @@ def test_reconciliation_reaps_crash_leftover_model_probe_app_server(
     monkeypatch.setattr(
         registry, "_process_group_matches_entry", _REAL_PROCESS_GROUP_MATCHES_ENTRY
     )
+    monkeypatch.setattr(registry, "_pgid_alive", _REAL_PGID_ALIVE)
     registry_path = registry.codex_native_process_registry_path()
     probe_home = tmp_path / "codex-model-probe"
     probe_home.mkdir()
@@ -469,6 +690,59 @@ def test_reconciliation_drops_dead_pids(tmp_path: Path, monkeypatch) -> None:
     )
     killed: list[tuple[int, signal.Signals]] = []
     monkeypatch.setattr(registry, "_pid_alive", lambda _pid: False)
+    monkeypatch.setattr(registry.os, "killpg", lambda pgid, sig: killed.append((pgid, sig)))
+
+    registry.reconcile_codex_native_process_registry(registry_path=path)
+
+    assert killed == []
+    assert _registry_payload(path) == []
+
+
+def test_reconciliation_keeps_entry_when_group_survives_sigkill(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """An entry whose process group still survives SIGKILL is retained for later sweeps."""
+    path = tmp_path / "registry.json"
+    registry.register_codex_native_process(
+        pid=123,
+        pgid=456,
+        session_tag="tag-stubborn",
+        owner_lock_path=None,
+        registry_path=path,
+    )
+    killed: list[tuple[int, signal.Signals]] = []
+    monkeypatch.setattr(registry, "_SIGTERM_GRACE_SECONDS", 0.0)
+    monkeypatch.setattr(registry, "_SIGKILL_GRACE_SECONDS", 0.0)
+    monkeypatch.setattr(registry, "_pid_alive", lambda pid: pid == 123)
+    monkeypatch.setattr(registry, "_pgid_alive", lambda pgid: pgid == 456)
+    monkeypatch.setattr(
+        registry,
+        "_process_cmdline",
+        lambda _pid: "codex omnigent_crash_teardown_tag=tag-stubborn app-server",
+    )
+    monkeypatch.setattr(registry.os, "killpg", lambda pgid, sig: killed.append((pgid, sig)))
+
+    registry.reconcile_codex_native_process_registry(registry_path=path)
+
+    assert killed == [(456, signal.SIGTERM), (456, signal.SIGKILL)]
+    assert [entry["session_tag"] for entry in _registry_payload(path)] == ["tag-stubborn"]
+
+
+def test_reconciliation_does_not_reap_non_leader_pgid_when_pid_exited(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A dead non-leader entry never signals an unrelated process group."""
+    path = tmp_path / "registry.json"
+    registry.register_codex_native_process(
+        pid=123,
+        pgid=456,
+        session_tag="tag-non-leader",
+        owner_lock_path=None,
+        registry_path=path,
+    )
+    killed: list[tuple[int, signal.Signals]] = []
+    monkeypatch.setattr(registry, "_pid_alive", lambda _pid: False)
+    monkeypatch.setattr(registry, "_pgid_alive", lambda pgid: pgid == 456)
     monkeypatch.setattr(registry.os, "killpg", lambda pgid, sig: killed.append((pgid, sig)))
 
     registry.reconcile_codex_native_process_registry(registry_path=path)
