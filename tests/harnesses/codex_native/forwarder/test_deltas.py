@@ -602,3 +602,82 @@ async def test_default_delta_flush_waits_for_the_200ms_batch_window() -> None:
             assert elapsed[0] >= 0.18, elapsed
         finally:
             await coalescer.close()
+
+
+@pytest.mark.asyncio
+async def test_newline_burst_coalesces_queued_deltas_without_shedding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    posts: list[str] = []
+
+    async def slow_post(
+        client: object,
+        session_id: str,
+        delta: str,
+        *,
+        message_id: str | None = None,
+        index: int | None = None,
+        final: bool | None = None,
+    ) -> None:
+        del client, session_id, message_id, index, final
+        posts.append(delta)
+        await asyncio.sleep(0.06)
+
+    monkeypatch.setattr(fwd, "_post_output_text_delta", slow_post)
+
+    async with httpx.AsyncClient(base_url="http://example.test") as client:
+        coalescer = fwd._OutputTextDeltaCoalescer(
+            client,
+            "conv_burst",
+            flush_interval_seconds=0.5,
+            flush_char_threshold=8192,
+        )
+        try:
+            for line_number in range(25):
+                await coalescer.append(f"line {line_number}\n", message_id="msg_1")
+            await coalescer.flush()
+        finally:
+            await coalescer.close()
+
+    expected = "".join(f"line {line_number}\n" for line_number in range(25))
+    assert "".join(posts) == expected
+    assert len(posts) <= 3
+
+
+@pytest.mark.asyncio
+async def test_newline_followed_by_queued_tail_flushes_once_queue_drains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    posts: list[str] = []
+    flushed = asyncio.Event()
+
+    async def record_post(
+        client: object,
+        session_id: str,
+        delta: str,
+        *,
+        message_id: str | None = None,
+        index: int | None = None,
+        final: bool | None = None,
+    ) -> None:
+        del client, session_id, message_id, index, final
+        posts.append(delta)
+        flushed.set()
+
+    monkeypatch.setattr(fwd, "_post_output_text_delta", record_post)
+
+    async with httpx.AsyncClient(base_url="http://example.test") as client:
+        coalescer = fwd._OutputTextDeltaCoalescer(
+            client,
+            "conv_tail",
+            flush_interval_seconds=10.0,
+            flush_char_threshold=8192,
+        )
+        try:
+            await coalescer.append("line 1\n", message_id="msg_1")
+            await coalescer.append("partial", message_id="msg_1")
+            await asyncio.wait_for(flushed.wait(), timeout=1.0)
+        finally:
+            await coalescer.close()
+
+    assert "".join(posts) == "line 1\npartial"
