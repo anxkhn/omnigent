@@ -399,6 +399,28 @@ def _requested_model_enum_from_step(step: dict[str, object]) -> str | None:
     return model if isinstance(model, str) and model else None
 
 
+def _executed_model_enum_from_step(step: dict[str, object]) -> str | None:
+    """
+    Extract the executed model enum from a PLANNER_RESPONSE DONE step.
+
+    Returns ``None`` when the step is not a committed PLANNER_RESPONSE or has
+    no ``metadata.modelUsage.model`` string.
+
+    :param step: One RPC step dict.
+    :returns: The model enum string, or ``None`` when absent.
+    """
+    if step.get("type") != _TYPE_PLANNER_RESPONSE or step.get("status") != _STATUS_DONE:
+        return None
+    metadata = step.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    raw_usage = metadata.get("modelUsage")
+    if not isinstance(raw_usage, dict):
+        return None
+    model = raw_usage.get("model")
+    return model if isinstance(model, str) and model else None
+
+
 def _resolve_display_name(model_enum: str, catalog: dict[str, object]) -> str:
     """
     Resolve a model enum to its human-readable ``displayName``.
@@ -2096,7 +2118,7 @@ async def _process_committed_step(
             state.active_turn_input_at = None
             state.planner_seen_for_turn = False
             state.cancelled_tool_for_turn = False
-        # Telemetry: model-change detection on USER_INPUT (design §10.4).
+        # Telemetry: model-change detection on USER_INPUT and PLANNER_RESPONSE DONE (design §10.4).
         await _maybe_emit_model_change(
             step,
             client=client,
@@ -3383,24 +3405,29 @@ async def _maybe_emit_model_change(
     state: _ReaderState,
 ) -> None:
     """
-    Emit ``external_model_change`` when a USER_INPUT step carries a new model enum.
+    Emit ``external_model_change`` when a step reports a new model enum.
+
+    Inspects both the requested model on ``USER_INPUT`` steps and the actual
+    executed ``metadata.modelUsage.model`` on ``PLANNER_RESPONSE`` ``DONE``
+    steps, so runtime model substitutions (such as quota fallbacks) update the
+    session's reported model.
 
     Tracks the per-run ``state.posted_model_enum`` baseline; emits only when the
-    turn's requested model differs from the last-emitted enum (design §10.4).
-    Effort is encoded in the model enum (no separate field), so one change event
-    covers both. The catalog is fetched once per run and cached in ``state``.
+    step's model differs from the last-emitted enum (design §10.4). Effort is
+    encoded in the model enum (no separate field), so one change event covers
+    both. The catalog is fetched once per run and cached in ``state``.
 
     De-dup: this function is only called inside the ``key not in state.seen``
-    branch, so a replayed USER_INPUT (already in ``seen``) never reaches here.
-    The enum-vs-posted_enum comparison further deduplicates same-model turns.
+    branch, so a replayed step (already in ``seen``) never reaches here. The
+    enum-vs-posted_enum comparison further deduplicates unchanged models.
 
-    :param step: One RPC step dict (must be a USER_INPUT).
+    :param step: One RPC step dict.
     :param client: HTTP client for Omnigent event posts.
     :param session_id: Omnigent conversation id.
     :param state: Per-run trackers (posted_model_enum + model_catalog + port).
     :returns: None.
     """
-    model_enum = _requested_model_enum_from_step(step)
+    model_enum = _requested_model_enum_from_step(step) or _executed_model_enum_from_step(step)
     if model_enum is None:
         return
     if model_enum == state.posted_model_enum:

@@ -3006,6 +3006,71 @@ def test_requested_model_enum_from_step_falls_back_to_requested_model() -> None:
 
 
 @pytest.mark.asyncio
+async def test_planner_response_executed_model_substitution_emits_model_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """A PLANNER_RESPONSE DONE with a different modelUsage.model emits external_model_change."""
+    user = _user_input_with_model("MODEL_PLACEHOLDER_M20", step_index=0)
+    planner = _planner_with_model_usage(
+        step_index=1,
+        model_enum="MODEL_PLACEHOLDER_M132",
+        input_tokens="100",
+        output_tokens="50",
+    )
+    frames = [_frame([user]), _frame([user, planner])]
+    sink = _PostSink()
+
+    await _run_with_telemetry(
+        bridge_dir=_bridge_dir(tmp_path),
+        sink=sink,
+        stream=_FrameScript(frames),
+        poll_steps=_StepScript([[]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+    )
+
+    model_change_events = [(et, d) for et, d in sink.posts if et == "external_model_change"]
+    assert len(model_change_events) == 2, (
+        f"expected 2 model_change events (requested then executed), got {model_change_events}"
+    )
+    assert model_change_events[0][1]["model"] == "Gemini 2.5 Flash"
+    assert model_change_events[1][1]["model"] == "Gemini 2.5 Pro"
+
+
+@pytest.mark.asyncio
+async def test_planner_response_matching_requested_model_no_duplicate_model_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """A PLANNER_RESPONSE DONE on the same model as USER_INPUT does not re-emit model_change."""
+    user = _user_input_with_model("MODEL_PLACEHOLDER_M20", step_index=0)
+    planner = _planner_with_model_usage(
+        step_index=1,
+        model_enum="MODEL_PLACEHOLDER_M20",
+        input_tokens="100",
+        output_tokens="50",
+    )
+    frames = [_frame([user]), _frame([user, planner])]
+    sink = _PostSink()
+
+    await _run_with_telemetry(
+        bridge_dir=_bridge_dir(tmp_path),
+        sink=sink,
+        stream=_FrameScript(frames),
+        poll_steps=_StepScript([[]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+    )
+
+    model_change_events = [(et, d) for et, d in sink.posts if et == "external_model_change"]
+    assert len(model_change_events) == 1
+    assert model_change_events[0][1]["model"] == "Gemini 2.5 Flash"
+
+
+@pytest.mark.asyncio
 async def test_two_turn_usage_is_cumulative(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
