@@ -834,6 +834,10 @@ class _CodexForwarderState:
     # Latest turn whose ``running`` edge this connection published, so a turn
     # whose ``turn/started`` was missed publishes it once from its first item.
     running_reported_turn_id: str | None = None
+    # Latest turn whose ``turn/started`` already attempted a ``running`` post,
+    # so the immediately following ``userMessage`` item is not stalled by another
+    # synchronous recovery attempt.
+    running_attempted_turn_id: str | None = None
     turn_diff_by_turn: dict[str, str] = field(default_factory=dict)
     # Whether model output has already settled the synthesized MCP startup
     # round. The round is seeded once per forwarder connection (never on
@@ -5569,14 +5573,15 @@ async def _maybe_handle_turn_event(
         async with _conversation_item_delivery_scope(session_id):
             if delta_coalescer is not None:
                 await delta_coalescer.flush()
+            turn_id = _turn_id_from_payload(params.get("turn")) or _turn_id_from_payload(params)
+            if forwarder_state is not None and bridge_dir is not None and turn_id is not None:
+                forwarder_state.running_attempted_turn_id = turn_id
             published = await _handle_turn_started(
                 client, session_id, bridge_dir, params, on_status_edge=on_status_edge
             )
             if forwarder_state is not None and bridge_dir is not None:
                 if published:
-                    forwarder_state.running_reported_turn_id = _turn_id_from_payload(
-                        params.get("turn")
-                    ) or _turn_id_from_payload(params)
+                    forwarder_state.running_reported_turn_id = turn_id
                 # A new turn opens a fresh reasoning block: the next reasoning
                 # delta must emit ``response.reasoning.started`` again.
                 forwarder_state.reasoning_stream_item_id = None
@@ -7554,6 +7559,13 @@ async def _post_missed_turn_start(
         return
     turn_id = _turn_id_from_payload(params)
     if turn_id is None or turn_id == forwarder_state.running_reported_turn_id:
+        return
+    item = params.get("item")
+    if (
+        isinstance(item, dict)
+        and item.get("type") == "userMessage"
+        and turn_id == forwarder_state.running_attempted_turn_id
+    ):
         return
     # Resume replay may end this turn concurrently; its terminal edge must win.
     async with _conversation_item_delivery_scope(session_id):

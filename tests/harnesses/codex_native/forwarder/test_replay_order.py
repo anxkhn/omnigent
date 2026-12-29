@@ -1325,3 +1325,113 @@ async def test_failed_running_publish_is_retried_by_the_next_live_item(
     assert outcomes == [mode, "accepted"]
     assert _running_statuses(client) == ["running"]
     assert state.running_reported_turn_id == "turn_1"
+
+
+@pytest.mark.asyncio
+async def test_failed_turn_started_does_not_retry_running_ahead_of_user_message(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Failed turn/started running post uses one attempt and does not stall userMessage."""
+    write_bridge_state(
+        tmp_path,
+        CodexNativeBridgeState(
+            session_id="conv_x",
+            socket_path=str(tmp_path / "app-server.sock"),
+            thread_id="thread_1",
+            codex_home=str(tmp_path / "codex-home"),
+            active_turn_id="turn_1",
+        ),
+    )
+    post_log: list[tuple[str, str | None]] = []
+    fail_running = True
+
+    class FlakyStatusClient:
+        async def post(
+            self, url: str, *, json: dict[str, Any] | None = None, **kwargs: Any
+        ) -> httpx.Response:
+            del kwargs
+            body = json or {}
+            event_type = str(body.get("type") or "?")
+            data = body.get("data") or {}
+            post_log.append((event_type, data.get("status")))
+            if event_type == "external_session_status":
+                if fail_running:
+                    return httpx.Response(502, request=httpx.Request("POST", url))
+                return httpx.Response(200, json={"ok": True}, request=httpx.Request("POST", url))
+            return httpx.Response(200, json={"ok": True}, request=httpx.Request("POST", url))
+
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(fwd.asyncio, "sleep", no_sleep)
+    client = FlakyStatusClient()
+    state = fwd._CodexForwarderState()
+    usage = fwd._SessionUsageCoalescer(client, "conv_x")  # type: ignore[arg-type]
+    elicit = fwd._CodexElicitationTaskTracker()
+    turn_started = {
+        "method": "turn/started",
+        "params": {"threadId": "thread_1", "turn": {"id": "turn_1", "status": "inProgress"}},
+    }
+    user_msg = {
+        "method": "item/completed",
+        "params": {
+            "threadId": "thread_1",
+            "turnId": "turn_1",
+            "item": {
+                "id": "msg_1",
+                "type": "userMessage",
+                "content": [{"type": "text", "text": "hello"}],
+            },
+        },
+    }
+    locks_token = fwd._conversation_item_locks.set({})
+    try:
+        await fwd._handle_event(
+            client,  # type: ignore[arg-type]
+            session_id="conv_x",
+            bridge_dir=tmp_path,
+            event=turn_started,
+            usage_coalescer=usage,
+            elicitation_tracker=elicit,
+            expected_thread_id="thread_1",
+            forwarder_state=state,
+        )
+        await fwd._post_missed_turn_start(
+            client,  # type: ignore[arg-type]
+            session_id="conv_x",
+            bridge_dir=tmp_path,
+            thread_id="thread_1",
+            event=user_msg,
+            forwarder_state=state,
+        )
+        await fwd._handle_event(
+            client,  # type: ignore[arg-type]
+            session_id="conv_x",
+            bridge_dir=tmp_path,
+            event=user_msg,
+            usage_coalescer=usage,
+            elicitation_tracker=elicit,
+            expected_thread_id="thread_1",
+            forwarder_state=state,
+        )
+        assert post_log == [
+            ("external_session_status", "running"),
+            ("external_session_status", "running"),
+            ("external_session_status", "running"),
+            ("external_conversation_item", None),
+        ]
+        assert state.running_reported_turn_id is None
+
+        # A subsequent non-userMessage item still recovers running once the server recovers.
+        fail_running = False
+        await fwd._post_missed_turn_start(
+            client,  # type: ignore[arg-type]
+            session_id="conv_x",
+            bridge_dir=tmp_path,
+            thread_id="thread_1",
+            event=_live_item("item_2"),
+            forwarder_state=state,
+        )
+        assert state.running_reported_turn_id == "turn_1"
+    finally:
+        fwd._conversation_item_locks.reset(locks_token)
