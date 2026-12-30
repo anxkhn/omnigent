@@ -3092,3 +3092,84 @@ async def test_bounded_discovery_rejects_repeated_cursor() -> None:
             session.list_tools.assert_awaited_with(cursor="same-page")
         finally:
             await conn.close()
+
+
+@pytest.mark.asyncio()
+async def test_unbounded_discovery_follows_next_cursor_and_caches_all_pages() -> None:
+    page1 = MagicMock()
+    page1.tools = [_make_mcp_tool_def("search_issues"), _make_mcp_tool_def("read_issue")]
+    page1.nextCursor = "page-2"
+    page2 = MagicMock()
+    page2.tools = [_make_mcp_tool_def("delete_issue")]
+    page2.nextCursor = None
+
+    with _mock_mcp_transport() as session:
+        session.list_tools.side_effect = [page1, page2]
+        config = _make_http_config(name="paginated-mcp")
+        conn = McpServerConnection(config=config)
+        try:
+            tools = await conn.connect()
+            assert [tool.name for tool in tools] == [
+                "search_issues",
+                "read_issue",
+                "delete_issue",
+            ]
+            assert session.list_tools.await_count == 2
+            session.list_tools.assert_awaited_with(cursor="page-2")
+        finally:
+            await conn.close()
+
+        conn_cached = McpServerConnection(config=config)
+        try:
+            cached_tools = await conn_cached.connect()
+            assert [tool.name for tool in cached_tools] == [
+                "search_issues",
+                "read_issue",
+                "delete_issue",
+            ]
+            assert session.list_tools.await_count == 2
+        finally:
+            await conn_cached.close()
+
+
+@pytest.mark.asyncio()
+async def test_unbounded_discovery_rejects_repeated_cursor() -> None:
+    config = _make_http_config(name="looping-mcp")
+    with _mock_mcp_transport() as session:
+        session.list_tools.return_value.nextCursor = "same-page"
+        conn = McpServerConnection(config=config)
+        try:
+            with pytest.raises(ValueError, match="repeated a cursor"):
+                await conn.connect()
+            assert session.list_tools.await_count == 2
+            session.list_tools.assert_awaited_with(cursor="same-page")
+            assert _cache_key(config) not in _discovery_cache
+        finally:
+            await conn.close()
+
+
+@pytest.mark.asyncio()
+async def test_unbounded_discovery_rejects_excessive_pages() -> None:
+    from omnigent.tools.mcp import _MAX_DISCOVERY_PAGES
+
+    config = _make_http_config(name="infinite-pages-mcp")
+    page_num = 0
+
+    def next_page(*, cursor: str | None = None) -> MagicMock:
+        nonlocal page_num
+        page_num += 1
+        result = MagicMock()
+        result.tools = [_make_mcp_tool_def(f"tool_{page_num}")]
+        result.nextCursor = f"page-{page_num + 1}"
+        return result
+
+    with _mock_mcp_transport() as session:
+        session.list_tools.side_effect = next_page
+        conn = McpServerConnection(config=config)
+        try:
+            with pytest.raises(ValueError, match="exceeded the pagination limit"):
+                await conn.connect()
+            assert session.list_tools.await_count == _MAX_DISCOVERY_PAGES
+            assert _cache_key(config) not in _discovery_cache
+        finally:
+            await conn.close()

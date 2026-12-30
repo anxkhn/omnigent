@@ -489,6 +489,9 @@ class _TransportErrorRecordingStream(httpx.AsyncByteStream):
         await self._inner.aclose()
 
 
+_MAX_DISCOVERY_PAGES = 100
+
+
 @dataclass
 class McpServerConnection:
     """
@@ -938,15 +941,23 @@ class McpServerConnection:
             raise RuntimeError("MCP session not initialized — call connect() first")
         tools_result = await self._session.list_tools()
         tools = list(tools_result.tools)
+        seen_cursors: set[str] = set()
+        pages = 1
+        while (
+            isinstance(tools_result.nextCursor, str)
+            and tools_result.nextCursor
+            and (self.discovery_limit is None or len(tools) < self.discovery_limit)
+        ):
+            if pages >= _MAX_DISCOVERY_PAGES:
+                raise ValueError("MCP tool discovery exceeded the pagination limit")
+            cursor = tools_result.nextCursor
+            if cursor in seen_cursors:
+                raise ValueError("MCP discovery repeated a cursor")
+            seen_cursors.add(cursor)
+            tools_result = await self._session.list_tools(cursor=cursor)
+            pages += 1
+            tools.extend(tools_result.tools)
         if self.discovery_limit is not None:
-            seen_cursors: set[str] = set()
-            while tools_result.nextCursor and len(tools) < self.discovery_limit:
-                cursor = tools_result.nextCursor
-                if cursor in seen_cursors:
-                    raise ValueError("MCP discovery repeated a cursor")
-                seen_cursors.add(cursor)
-                tools_result = await self._session.list_tools(cursor=cursor)
-                tools.extend(tools_result.tools)
             tools = tools[: self.discovery_limit]
         else:
             self._update_cache(tools)
