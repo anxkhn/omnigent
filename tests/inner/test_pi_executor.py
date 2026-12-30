@@ -6203,6 +6203,160 @@ def test_pi_turn_without_usage_leaves_usage_none() -> None:
     _run(_test())
 
 
+def test_pi_usage_extracts_and_aggregates_context_window() -> None:
+    """Positive int context_window survives extraction and aggregation."""
+    from omnigent.inner.pi_executor import _aggregate_pi_turn_usage, _extract_pi_turn_usage
+
+    msg = {
+        "role": "assistant",
+        "model": "test-model",
+        "usage": {"input": 100, "output": 20, "totalTokens": 120, "cacheRead": 0, "cacheWrite": 0},
+        "context_window": 200_000,
+    }
+    extracted = _extract_pi_turn_usage(msg, fallback_model="test-model")
+    assert extracted is not None
+    assert extracted.get("context_window") == 200_000
+
+    agg = _aggregate_pi_turn_usage([extracted], fallback_model="test-model")
+    assert agg is not None
+    assert agg.get("context_window") == 200_000
+
+    # Explicit context_window argument overrides message-level value.
+    agg_override = _aggregate_pi_turn_usage(
+        [extracted], fallback_model="test-model", context_window=1_000_000
+    )
+    assert agg_override is not None
+    assert agg_override.get("context_window") == 1_000_000
+
+    # Booleans and non-positive values are ignored.
+    for bad in (0, -100, True, "200000"):
+        bad_msg = {**msg, "context_window": bad}
+        bad_extracted = _extract_pi_turn_usage(bad_msg, fallback_model="test-model")
+        assert bad_extracted is not None
+        assert "context_window" not in bad_extracted
+
+
+def test_pi_executor_records_and_resets_extension_context_window() -> None:
+    """Extension-reported context_window flows into max_context_tokens() and TurnComplete.usage,
+    isolates sessions, rejects stale process_id reports, and resets on model switch or close.
+    """
+
+    async def _test() -> None:
+        executor = _executor_with_scripted_rpc(
+            [
+                json.dumps({"type": "response", "success": True}),
+                json.dumps(
+                    {
+                        "type": "message_end",
+                        "message": {
+                            "role": "assistant",
+                            "model": "model-a",
+                            "stopReason": "stop",
+                            "usage": {
+                                "input": 100,
+                                "output": 20,
+                                "totalTokens": 120,
+                                "cacheRead": 0,
+                                "cacheWrite": 0,
+                            },
+                        },
+                    }
+                ),
+                json.dumps({"type": "agent_end", "messages": []}),
+            ]
+        )
+        from omnigent.inner.pi_executor import _PiSessionState
+
+        assert executor.max_context_tokens() is None
+        executor._session_states["__default__"] = _PiSessionState(process_id="proc-1")
+
+        # Tool-less sessions still start the authenticated bridge and load the reporting extension.
+        port = await executor._ensure_tool_server([])
+        assert port is not None
+        assert executor._tool_server is not None
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            frame = {
+                "id": "cw-1",
+                "token": executor._tool_server.token,
+                "kind": "context_window",
+                "context_window": 272_000,
+                "session_key": "__default__",
+                "process_id": "proc-1",
+            }
+            writer.write((json.dumps(frame) + "\n").encode("utf-8"))
+            await writer.drain()
+            ack = json.loads((await reader.readline()).decode("utf-8"))
+            assert ack == {"ok": True}
+            writer.close()
+            await writer.wait_closed()
+
+            assert executor.max_context_tokens() == 272_000
+
+            events = [
+                e
+                async for e in executor.run_turn(
+                    [{"role": "user", "content": "hi"}],
+                    [],
+                    "system",
+                )
+            ]
+            completes = [e for e in events if isinstance(e, TurnComplete)]
+            assert len(completes) == 1
+            assert completes[0].usage is not None
+            assert completes[0].usage.get("context_window") == 272_000
+
+            # Switching model replaces the RPC process, resets context_window, and rejects stale
+            # process_id reports without clobbering another live session's window.
+            fresh_executor = PiExecutor(pi_path="/usr/bin/pi")
+            try:
+                with patch.object(_PiRpcSession, "start", new=AsyncMock()):
+                    await fresh_executor._ensure_rpc("sess-a", "system", "model-a", [])
+                    await fresh_executor._ensure_rpc("sess-b", "system", "model-b", [])
+                    old_pid_a = fresh_executor._session_states["sess-a"].process_id
+                    pid_b = fresh_executor._session_states["sess-b"].process_id
+                    assert old_pid_a is not None and pid_b is not None
+                    fresh_executor._record_context_window("sess-a", old_pid_a, 272_000)
+                    fresh_executor._record_context_window("sess-b", pid_b, 128_000)
+                    assert fresh_executor.max_context_tokens() == 128_000
+
+                    await fresh_executor._ensure_rpc("sess-a", "system", "model-c", [])
+                    assert fresh_executor._session_states["sess-a"].context_window is None
+                    # A delayed report from sess-a's replaced process is ignored.
+                    fresh_executor._record_context_window("sess-a", old_pid_a, 272_000)
+                    assert fresh_executor._session_states["sess-a"].context_window is None
+                    # sess-b remains live and unaffected.
+                    assert fresh_executor.max_context_tokens() == 128_000
+
+                    await fresh_executor.close_session("sess-b")
+                    assert fresh_executor.max_context_tokens() is None
+            finally:
+                await fresh_executor.close()
+        finally:
+            await executor.close()
+
+    _run(_test())
+
+
+def test_extension_js_reports_context_window() -> None:
+    """Generated extension JS reads ctx.getContextUsage().contextWindow and awaits ack."""
+    js = _generate_extension_js(12345, [], "tok-secret", session_key="sess-1", process_id="p-1")
+    assert "getContextUsage" in js
+    assert "contextWindow" in js
+    assert '"context_window"' in js
+    assert 'const SESSION_KEY = "sess-1";' in js
+    assert 'const PROCESS_ID = "p-1";' in js
+
+    # Tool-less _build_env_and_dir still writes the reporting extension without --tools.
+    executor = PiExecutor(pi_path="/usr/bin/pi")
+    config = executor._build_env_and_dir([], 12345, "tok-secret", None, session_key="sess-1")
+    try:
+        assert "--extension" in config.extra_args
+        assert "--tools" not in config.extra_args
+    finally:
+        shutil.rmtree(config.tmp_dir, ignore_errors=True)
+
+
 @pytest.mark.parametrize(
     "method, handler_mode, expected",
     [

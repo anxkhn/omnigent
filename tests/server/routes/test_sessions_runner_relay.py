@@ -912,6 +912,35 @@ def test_context_labels_from_turn_usage_shapes() -> None:
     no_model = _context_labels_from_turn_usage({"context_tokens": 42})
     assert no_model == {"omnigent.last_context_tokens": "42"}
 
+    # Explicit measured context_window wins over catalog/default sizing (and works without model).
+    measured = _context_labels_from_turn_usage(
+        {"context_tokens": 1234, "context_window": 272_000, "model": "claude-sonnet-5"}
+    )
+    assert measured["omnigent.last_context_tokens"] == "1234"
+    assert measured["omnigent.last_context_window"] == "272000"
+
+    measured_no_model = _context_labels_from_turn_usage(
+        {"context_tokens": 500, "context_window": 131_072}
+    )
+    assert measured_no_model == {
+        "omnigent.last_context_tokens": "500",
+        "omnigent.last_context_window": "131072",
+    }
+
+    # Invalid/non-positive or bool context_window falls back to catalog sizing.
+    bad_window = _context_labels_from_turn_usage(
+        {"context_tokens": 100, "context_window": 0, "model": "claude-sonnet-5"}
+    )
+    assert bad_window["omnigent.last_context_window"] == str(
+        get_model_context_window("claude-sonnet-5")
+    )
+    bool_window = _context_labels_from_turn_usage(
+        {"context_tokens": 100, "context_window": True, "model": "claude-sonnet-5"}
+    )
+    assert bool_window["omnigent.last_context_window"] == str(
+        get_model_context_window("claude-sonnet-5")
+    )
+
 
 @pytest.mark.asyncio
 async def test_relay_persists_context_window_labels_for_inprocess_turn(db_uri: str) -> None:

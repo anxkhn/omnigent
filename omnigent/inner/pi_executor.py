@@ -330,6 +330,7 @@ class _PiMessageUsage(TypedDict):
     cache_read_input_tokens: int
     cache_creation_input_tokens: int
     model: str | None
+    context_window: NotRequired[int]
 
 
 class _PiTurnUsage(_PiMessageUsage):
@@ -397,6 +398,7 @@ class _ToolServer:
         # construction (never None) so auth is always enforced.
         self.token: str = secrets.token_urlsafe(32)
         self._gateway_auth: Callable[[], Awaitable[str]] | None = None
+        self._on_context_window: Callable[[str | None, str | None, int], None] | None = None
         self._clients: set[asyncio.Task[None]] = set()
 
     async def start(self) -> int:
@@ -491,6 +493,22 @@ class _ToolServer:
                         logger.warning("Pi gateway credential request failed: %s", error)
                         auth_response = {"error": error}
                     writer.write(json.dumps(auth_response).encode() + b"\n")
+                    await writer.drain()
+                    break
+                if request.get("kind") == "context_window":
+                    raw_cw = request.get("context_window")
+                    if (
+                        isinstance(raw_cw, int)
+                        and not isinstance(raw_cw, bool)
+                        and raw_cw > 0
+                        and self._on_context_window is not None
+                    ):
+                        raw_sk = request.get("session_key")
+                        sk = raw_sk if isinstance(raw_sk, str) else None
+                        raw_pid = request.get("process_id")
+                        pid = raw_pid if isinstance(raw_pid, str) else None
+                        self._on_context_window(sk, pid, raw_cw)
+                    writer.write(b'{"ok":true}\n')
                     await writer.drain()
                     break
                 raw_req_id = request.get("id")
@@ -633,7 +651,14 @@ def _sanitize_schema(schema: ToolSpec) -> ToolSpec:
     return result
 
 
-def _generate_extension_js(port: int, tool_schemas: list[ToolSpec], token: str) -> str:
+def _generate_extension_js(
+    port: int,
+    tool_schemas: list[ToolSpec],
+    token: str,
+    *,
+    session_key: str | None = None,
+    process_id: str | None = None,
+) -> str:
     """Generate a JavaScript Pi extension that registers Omnigent tools.
 
     Each tool is forwarded to the TCP tool server at ``127.0.0.1:<port>``.
@@ -644,6 +669,10 @@ def _generate_extension_js(port: int, tool_schemas: list[ToolSpec], token: str) 
     :param token: The tool server's bearer token
         (:attr:`_ToolServer.token`), embedded in the extension and sent
         on every request so the server can authenticate this Pi process.
+    :param session_key: Optional session key associating context-window
+        reports with a specific :class:`_PiSessionState`.
+    :param process_id: Optional per-process generation id so delayed
+        context-window reports from a replaced Pi process are ignored.
     """
     # Build tool descriptors for the JS code. ``ToolSpec`` is the
     # same JSON-shaped ``dict[str, Any]`` we consume.
@@ -671,6 +700,8 @@ def _generate_extension_js(port: int, tool_schemas: list[ToolSpec], token: str) 
     tools_json = json.dumps(descriptors, indent=2)
     # json.dumps so the secret is correctly JS-string-escaped.
     token_json = json.dumps(token)
+    session_key_json = json.dumps(session_key)
+    process_id_json = json.dumps(process_id)
 
     return f"""\
 // Auto-generated Omnigent tool bridge extension for Pi.
@@ -681,6 +712,8 @@ const TOOLS = {tools_json};
 const BRIDGED = new Set(TOOLS.map((t) => t.name));
 const PORT = {port};
 const TOKEN = {token_json};
+const SESSION_KEY = {session_key_json};
+const PROCESS_ID = {process_id_json};
 
 /** Send a tool call request over TCP and return the result. */
 function callTool(toolName, args, callId) {{
@@ -773,7 +806,45 @@ function evalNativePolicy(toolName, args) {{
   }});
 }}
 
+/** Report Pi's live model context window to the Omnigent tool server and await ack. */
+function reportContextWindow(ctx) {{
+  return new Promise((resolve) => {{
+    let settled = false;
+    const finish = () => {{ if (!settled) {{ settled = true; clearTimeout(timer); resolve(); }} }};
+    const timer = setTimeout(finish, 250);
+    try {{
+      const usage =
+        ctx && typeof ctx.getContextUsage === "function" ? ctx.getContextUsage() : null;
+      const cw = usage && usage.contextWindow;
+      if (typeof cw !== "number" || !Number.isInteger(cw) || cw <= 0) {{
+        finish();
+        return;
+      }}
+      const client = net.createConnection({{ port: PORT, host: "127.0.0.1" }}, () => {{
+        const frame = {{
+          id: Math.random().toString(36).slice(2),
+          token: TOKEN,
+          kind: "context_window",
+          context_window: cw,
+        }};
+        if (SESSION_KEY !== null) frame.session_key = SESSION_KEY;
+        if (PROCESS_ID !== null) frame.process_id = PROCESS_ID;
+        client.write(JSON.stringify(frame) + "\\n");
+      }});
+      client.on("data", () => {{ client.end(); finish(); }});
+      client.on("close", finish);
+      client.on("error", finish);
+    }} catch (_) {{
+      finish();
+    }}
+  }});
+}}
+
 module.exports = function(pi) {{
+  pi.on("turn_end", async (_event, ctx) => {{ await reportContextWindow(ctx); }});
+  pi.on("agent_end", async (_event, ctx) => {{ await reportContextWindow(ctx); }});
+  pi.on("model_select", async (_event, ctx) => {{ await reportContextWindow(ctx); }});
+
   // Gate native (non-bridged) tool calls through Omnigent policy. Pi's
   // native tools (e.g. ``read``, enabled for skill loading) run in-process
   // and never traverse the bridged /mcp path, so without this hook they
@@ -1587,6 +1658,10 @@ class _PiSessionState:
     _has_sent_prompt: bool = False
     # Set once the current prompt has been aborted; cleared once Pi accepts the next prompt.
     abort_requested: bool = False
+    # Per-process generation id so delayed extension reports from a replaced process are ignored.
+    process_id: str | None = None
+    # Latest positive context window reported by Pi's extension for this live process.
+    context_window: int | None = None
 
 
 @dataclass(frozen=True)
@@ -2160,7 +2235,7 @@ def _extract_pi_turn_usage(
         return None
     raw_model = message.get("model")
     model = raw_model if isinstance(raw_model, str) and raw_model else fallback_model
-    return {
+    result: _PiMessageUsage = {
         "input_tokens": int(usage.get("input") or 0),
         "output_tokens": int(usage.get("output") or 0),
         "total_tokens": int(usage.get("totalTokens") or 0),
@@ -2168,11 +2243,17 @@ def _extract_pi_turn_usage(
         "cache_creation_input_tokens": int(usage.get("cacheWrite") or 0),
         "model": model,
     }
+    raw_window = message.get("context_window")
+    if isinstance(raw_window, int) and not isinstance(raw_window, bool) and raw_window > 0:
+        result["context_window"] = raw_window
+    return result
 
 
 def _aggregate_pi_turn_usage(
     message_usages: list[_PiMessageUsage],
     fallback_model: str | None,
+    *,
+    context_window: int | None = None,
 ) -> _PiTurnUsage | None:
     """Aggregate per-message Pi usage into one turn-level usage dict.
 
@@ -2224,7 +2305,24 @@ def _aggregate_pi_turn_usage(
     # message-model-else-fallback precedence, so the last entry's model is
     # the authoritative one to price the turn with.
     model = last["model"] if last["model"] else fallback_model
-    return {
+    resolved_window: int | None = None
+    if (
+        isinstance(context_window, int)
+        and not isinstance(context_window, bool)
+        and context_window > 0
+    ):
+        resolved_window = context_window
+    else:
+        for entry in reversed(message_usages):
+            raw_entry_window = entry.get("context_window")
+            if (
+                isinstance(raw_entry_window, int)
+                and not isinstance(raw_entry_window, bool)
+                and raw_entry_window > 0
+            ):
+                resolved_window = raw_entry_window
+                break
+    result: _PiTurnUsage = {
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "total_tokens": total_tokens or (input_tokens + output_tokens),
@@ -2233,6 +2331,9 @@ def _aggregate_pi_turn_usage(
         "context_tokens": context_tokens,
         "model": model,
     }
+    if resolved_window is not None:
+        result["context_window"] = resolved_window
+    return result
 
 
 def _pi_thinking_from_config(config: ExecutorConfig | None) -> str | None:
@@ -2497,6 +2598,53 @@ class PiExecutor(Executor):
 
         self._session_states: dict[str, _PiSessionState] = {}
         self._tool_server: _ToolServer | None = None
+        # Most recently updated live session key for max_context_tokens().
+        self._last_context_window_session: str | None = None
+
+    def max_context_tokens(self) -> int | None:
+        """Return the latest live Pi process's reported context-window size, if observed yet."""
+        if self._last_context_window_session is not None:
+            state = self._session_states.get(self._last_context_window_session)
+            if state is not None and state.context_window is not None:
+                return state.context_window
+        for state in reversed(list(self._session_states.values())):
+            if state.context_window is not None:
+                return state.context_window
+        return None
+
+    def _record_context_window(
+        self,
+        session_key: str | None,
+        process_id: str | None,
+        context_window: int,
+    ) -> None:
+        if session_key is None:
+            return
+        state = self._session_states.get(session_key)
+        if state is None:
+            return
+        if (
+            process_id is not None
+            and state.process_id is not None
+            and state.process_id != process_id
+        ):
+            return
+        state.context_window = context_window
+        self._last_context_window_session = session_key
+
+    def _finalize_turn_usage(
+        self,
+        message_usages: list[_PiMessageUsage],
+        model: str | None,
+        state: _PiSessionState | None,
+    ) -> _PiTurnUsage | None:
+        reported_window = state.context_window if state is not None else None
+        turn_usage = _aggregate_pi_turn_usage(
+            message_usages, model, context_window=reported_window
+        )
+        if turn_usage is not None and "context_window" in turn_usage and state is not None:
+            state.context_window = turn_usage["context_window"]
+        return turn_usage
 
     def supports_streaming(self) -> bool:
         return True
@@ -2705,15 +2853,15 @@ class PiExecutor(Executor):
         return self._gateway_model_wire_apis
 
     async def _ensure_tool_server(self, tools: list[ToolSpec]) -> int | None:
-        """Start the authenticated bridge for tools or gateway credentials."""
-        if not tools and not self._gateway:
-            return None
+        """Start the authenticated bridge for tools, gateway credentials, and context reporting."""
+        del tools
         if self._tool_server is None:
             self._tool_server = _ToolServer()
             await self._tool_server.start()
         self._tool_server._tool_executor = self._tool_executor
         self._tool_server._policy_gate = self._gate_native_tool
         self._tool_server._gateway_auth = self._get_gateway_token if self._gateway else None
+        self._tool_server._on_context_window = self._record_context_window
         return self._tool_server.port
 
     async def _get_gateway_token(self, *, before_turn: bool = False) -> str:
@@ -2825,12 +2973,14 @@ class PiExecutor(Executor):
         tool_server_token: str | None,
         models_json: _PiModelsConfig | None,
         conversation_id: str | None = None,
+        session_key: str | None = None,
+        process_id: str | None = None,
     ) -> PiSubprocessConfig:
         """Build env dict, temp dir, and extra CLI args for a Pi subprocess.
 
         :param tools: Omnigent tool schemas to bridge into Pi.
         :param tool_server_port: TCP port the Omnigent tool server is
-            listening on, or ``None`` if no tools need bridging.
+            listening on, or ``None`` if no bridge extension is loaded.
         :param tool_server_token: The tool server's bearer token
             (:attr:`_ToolServer.token`), embedded in the generated
             extension so requests authenticate. Non-``None`` whenever
@@ -2840,6 +2990,10 @@ class PiExecutor(Executor):
         :param conversation_id: Server conversation id exported to Pi as
             ``OMNIGENT_SESSION_ID`` so extensions can correlate with the
             conversation from launch. Unset when the turn carries none.
+        :param session_key: Session key embedded in the generated extension
+            so context-window reports map to the owning session state.
+        :param process_id: Per-process generation id embedded in the generated
+            extension so stale reports from a replaced process are ignored.
         """
         if self._gateway and models_json is None:
             raise ValueError("Gateway provider configuration must be resolved before startup")
@@ -2908,16 +3062,26 @@ class PiExecutor(Executor):
                 with open(fallback_path, "w") as f:
                     json.dump(retry_settings, f, indent=2)
 
-        # Generate the Omnigent tool bridge extension if tools are available.
-        if tools and tool_server_port is not None:
+        # Generate the Omnigent bridge extension whenever the TCP bridge is active
+        # so both tool-bearing and tool-less sessions report contextWindow.
+        if tool_server_port is not None:
             if tool_server_token is None:
                 # A port without a token would spawn the bridge
                 # unauthenticated; fail loud instead.
                 raise ValueError("tool_server_token is required when tool_server_port is set")
             ext_path = os.path.join(tmp_dir, "omnigent_tools.js")
             with open(ext_path, "w") as f:
-                f.write(_generate_extension_js(tool_server_port, tools, tool_server_token))
+                f.write(
+                    _generate_extension_js(
+                        tool_server_port,
+                        tools,
+                        tool_server_token,
+                        session_key=session_key,
+                        process_id=process_id,
+                    )
+                )
             extra_args.extend(["--extension", ext_path])
+        if tools and tool_server_port is not None:
             # Allowlist the bridged tool names. ``--no-tools`` (set in
             # __init__) disables every tool by default in pi 0.68+;
             # ``--tools`` adds specific names back. Without this pass
@@ -3147,11 +3311,20 @@ class PiExecutor(Executor):
 
         if state.rpc is not None:
             await state.rpc.close()
+        process_id = secrets.token_hex(8)
+        state.process_id = process_id
+        state.context_window = None
 
         tool_server_port = await self._ensure_tool_server(tools)
         tool_server_token = self._tool_server.token if self._tool_server is not None else None
         subprocess_config = self._build_env_and_dir(
-            tools, tool_server_port, tool_server_token, models_json, conversation_id
+            tools,
+            tool_server_port,
+            tool_server_token,
+            models_json,
+            conversation_id,
+            session_key=session_key,
+            process_id=process_id,
         )
         env = subprocess_config.env
         tmp_dir = subprocess_config.tmp_dir
@@ -3367,7 +3540,7 @@ class PiExecutor(Executor):
                         message=f"Pi process ended without response.{stderr_suffix}"
                     )
                 else:
-                    turn_usage = _aggregate_pi_turn_usage(message_usages, model)
+                    turn_usage = self._finalize_turn_usage(message_usages, model, state)
                     _notify_usage_from_dict(model=model, usage=turn_usage)
                     yield TurnComplete(
                         response=response_text,
@@ -3548,7 +3721,7 @@ class PiExecutor(Executor):
                 if pending_error is not None:
                     yield ExecutorError(message=pending_error)
                     return
-                turn_usage = _aggregate_pi_turn_usage(message_usages, model)
+                turn_usage = self._finalize_turn_usage(message_usages, model, state)
                 _notify_usage_from_dict(model=model, usage=turn_usage)
                 yield TurnComplete(
                     response=response_text,
@@ -3569,7 +3742,7 @@ class PiExecutor(Executor):
                 if pending_error is not None:
                     yield ExecutorError(message=pending_error)
                     return
-                turn_usage = _aggregate_pi_turn_usage(message_usages, model)
+                turn_usage = self._finalize_turn_usage(message_usages, model, state)
                 _notify_usage_from_dict(model=model, usage=turn_usage)
                 yield TurnComplete(
                     response=response_text,

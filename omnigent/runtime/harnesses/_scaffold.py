@@ -2126,11 +2126,18 @@ class HarnessApp:
         usage: Usage | None = None
         if ctx.provider_usage is not None:
             u = ctx.provider_usage
+            raw_cw = u.get("context_window")
+            context_window = (
+                raw_cw
+                if isinstance(raw_cw, int) and not isinstance(raw_cw, bool) and raw_cw > 0
+                else None
+            )
             usage = Usage(
                 input_tokens=u.get("input_tokens") or 0,
                 output_tokens=u.get("output_tokens") or 0,
                 total_tokens=u.get("total_tokens") or 0,
                 context_tokens=u.get("context_tokens"),
+                context_window=context_window,
                 # Carry the cache breakdown through to response.completed
                 # so the server-side cost path can price cache reads /
                 # writes at their own rates. Anthropic-style executors
