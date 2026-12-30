@@ -106,6 +106,7 @@ def test_prepare_managed_pi_agent_dir_links_only_supported_resources(tmp_path: P
         "mcp.json",
         "mcp-auth.json",
         "keybindings.json",
+        "trust.json",
         "auth.json",
         "models.json",
         "AGENTS.override.md",
@@ -130,6 +131,7 @@ def test_prepare_managed_pi_agent_dir_links_only_supported_resources(tmp_path: P
         "prompts",
         "themes",
         "keybindings.json",
+        "trust.json",
         "AGENTS.override.md",
         "AGENTS.md",
         "CLAUDE.md",
@@ -283,3 +285,25 @@ def test_source_is_never_rewritten_in_place(tmp_path: Path) -> None:
         tmp_path, global_agent_dir=tmp_path, overlay={"retry": {"enabled": True}}
     )
     assert settings_path.read_text() == "{}"
+
+
+def test_prepare_managed_pi_agent_dir_persists_first_trust_decision_across_sessions(
+    tmp_path: Path,
+) -> None:
+    """First-run trust decision written through session A's link is visible to session B."""
+    global_agent = tmp_path / "global-agent"
+    session_a = tmp_path / "session-a"
+    session_b = tmp_path / "session-b"
+
+    prepare_managed_pi_agent_dir(session_a, global_agent_dir=global_agent)
+    # Re-preparing before the file exists keeps the link pointing at the global store.
+    prepare_managed_pi_agent_dir(session_a, global_agent_dir=global_agent)
+    assert (session_a / "trust.json").is_symlink()
+    assert (session_a / "trust.json").readlink() == global_agent / "trust.json"
+
+    decision = {"/example/project": True}
+    (session_a / "trust.json").write_text(json.dumps(decision), encoding="utf-8")
+
+    prepare_managed_pi_agent_dir(session_b, global_agent_dir=global_agent)
+    assert (session_b / "trust.json").is_symlink()
+    assert json.loads((session_b / "trust.json").read_text(encoding="utf-8")) == decision

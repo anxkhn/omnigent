@@ -32,6 +32,7 @@ _PI_AGENT_RESOURCES = (
     "mcp.json",
     "mcp-auth.json",
     "keybindings.json",
+    "trust.json",
 )
 
 
@@ -119,7 +120,11 @@ def _symlink_agent_resources(
                 target.unlink()
             elif target.exists():
                 continue
-            if source.exists():
+            if name == "trust.json":
+                # Pi creates this on the first trust decision, which must reach the global store.
+                global_agent_dir.mkdir(parents=True, exist_ok=True)
+                target.symlink_to(source)
+            elif source.exists():
                 target.symlink_to(source, target_is_directory=source.is_dir())
         except OSError as exc:
             _logger.warning(
@@ -143,7 +148,8 @@ def prepare_managed_pi_agent_dir(
     Copies (merges) ``settings.json`` from the user's global agent dir into
     *managed_dir*, applies *overlay* (e.g. Omnigent retry policy), and
     links supported resources, and preserves their relative settings paths.
-    Linked resources are writable shared state; Pi may update MCP OAuth tokens.
+    Linked resources are writable shared state; Pi may update MCP OAuth tokens
+    and project trust decisions (`trust.json`).
     MCP servers the host configures for Claude Code, Codex, or Cursor are added
     through a managed ``mcp.json`` copy when the user's file lacks them (see
     :func:`omnigent.inner.pi_mcp.sync_managed_pi_mcp_config`). When the
