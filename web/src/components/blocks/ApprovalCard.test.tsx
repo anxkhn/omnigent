@@ -1446,6 +1446,86 @@ describe("ApprovalCard — multi-choice options", () => {
 
     expect(screen.getByText(/Selected: Alpha/)).toBeDefined();
   });
+
+  it("shows the tool call preview alongside option buttons for ACP permission cards", () => {
+    render(
+      <ApprovalCard
+        elicitationId="elic_acp_perm"
+        message="Agent wants to use **Tidy up**"
+        phase="tool_call"
+        policyName="acp_sdk_permission"
+        contentPreview='Tidy up({"command": "rm -rf ./old-orders"})'
+        requestedSchema={{
+          type: "object",
+          properties: {
+            answer: {
+              type: "string",
+              enum: ["Allow", "Allow for this session", "Reject"],
+            },
+          },
+          required: ["answer"],
+        }}
+        status="pending"
+        response={null}
+      />,
+    );
+
+    expect(screen.getByTestId("approval-card-options")).toBeDefined();
+    expect(screen.getByRole("button", { name: "Allow" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Allow for this session" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Reject" })).toBeDefined();
+    expect(screen.getByText(/rm -rf \.\/old-orders/)).toBeDefined();
+  });
+
+  it("does not duplicate the question as a preview for ask_user_question option cards", () => {
+    const { container } = render(
+      <ApprovalCard
+        elicitationId="elic_aqu_no_dup"
+        message="Which framework should we use?"
+        phase="ask_user_question"
+        policyName="claude_native_ask_user_question"
+        contentPreview="Which framework should we use?"
+        requestedSchema={{
+          type: "object",
+          properties: {
+            answer: { type: "string", enum: ["React", "Vue"] },
+          },
+          required: ["answer"],
+        }}
+        status="pending"
+        response={null}
+      />,
+    );
+
+    expect(container.querySelector("pre")).toBeNull();
+  });
+
+  it("keeps raw transport JSON hidden for codex_mcp_elicitation option cards", () => {
+    const { container } = render(
+      <ApprovalCard
+        elicitationId="elic_codex_mcp_enum"
+        message="Choose an environment"
+        phase="codex_mcp_elicitation"
+        policyName="codex_mcp_elicitation"
+        contentPreview='{"threadId":"thr_123","turnId":"turn_456","message":"Choose an environment"}'
+        requestedSchema={{
+          type: "object",
+          properties: {
+            answer: { type: "string", enum: ["Staging", "Production"] },
+          },
+          required: ["answer"],
+        }}
+        status="pending"
+        response={null}
+      />,
+    );
+
+    expect(screen.getByTestId("approval-card-options")).toBeDefined();
+    expect(screen.getByRole("button", { name: "Staging" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Production" })).toBeDefined();
+    expect(container.querySelector("pre")).toBeNull();
+    expect(screen.queryByText(/thr_123/)).toBeNull();
+  });
 });
 
 describe("ApprovalCard — AskUserQuestion form (parsed from content_preview)", () => {

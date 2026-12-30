@@ -696,17 +696,13 @@ export function ApprovalCard({
     () => scheduledTaskReviewOf(policyName, message),
     [policyName, message],
   );
-  // Hide the raw JSON preview for AskUserQuestion (the form already
-  // renders the questions + options structurally) and for option-
-  // button mode (the buttons render the choices). Codex command
-  // approvals get a dedicated command render below, so showing the
-  // transport JSON would expose unrelated ids and duplicate details.
-  // A Bash prompt shows its command as text with real line breaks, not as the JSON preview.
+  // Hide raw JSON previews when a dedicated view renders the prompt; keep
+  // previews on multi-choice tool_call cards (ACP options) so the call stays visible.
   const shellCommand = useMemo(() => bashCommandOf(contentPreview), [contentPreview]);
   const formattedPreview =
     isAskUserQuestion ||
     isExitPlanMode ||
-    isMultiChoice ||
+    (isMultiChoice && phase !== "tool_call") ||
     isSchemaForm ||
     isCodexCommandApproval ||
     fileEditDiff !== null
