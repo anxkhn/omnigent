@@ -273,16 +273,18 @@ def role_permission_launch_labels(
 
 def role_codex_report_args(labels: Mapping[str, Any], args: list[str]) -> list[str] | None:
     """Expand reported permission settings before role validation."""
-    # The forwarder omits workspace-write/on-request selectors. Reconstruct the
-    # reported reviewer, rather than applying a new session's default to a live one.
+    # Older forwarders omitted workspace-write/on-request selectors; newer ones emit
+    # them explicitly. Reconstruct the reported reviewer rather than applying a new
+    # session's default to a live one.
     if role_requires_approval(labels):
         require_role_labels(labels)
         profile = ["-c", 'default_permissions=":workspace"', "-c", 'approval_policy="on-request"']
+        workspace_write = ["--sandbox", "workspace-write", "--ask-for-approval", "on-request"]
         for mode in ("ask-for-approval", "approve-for-me"):
             canonical = PERMISSION_LAUNCH_ARGS["codex-native"][mode]
             if args in (canonical[4:], [*profile, *canonical[4:]]):
                 return role_permission_args("codex-native", mode)
-        if args in ([], profile):
+        if args in ([], workspace_write, profile):
             return role_permission_args("codex-native", "ask-for-approval")
         read_only = PERMISSION_LAUNCH_ARGS["codex-native"]["read-only"]
         read_only_profile = [

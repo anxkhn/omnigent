@@ -680,6 +680,43 @@ def test_codex_permission_settings_fall_back_to_legacy_policy_args() -> None:
     ]
 
 
+@pytest.mark.parametrize("reviewer", [None, "user", "auto_review"])
+@pytest.mark.parametrize(
+    ("sandbox_key", "raw_type", "expected_sandbox"),
+    [
+        ("sandboxPolicy", "workspace-write", "workspace-write"),
+        ("sandboxPolicy", "workspaceWrite", "workspace-write"),
+        ("sandbox", "workspaceWrite", "workspace-write"),
+        ("sandboxPolicy", "readOnly", "read-only"),
+        ("sandbox", "dangerFullAccess", "danger-full-access"),
+    ],
+)
+def test_codex_permission_settings_emit_explicit_flags_for_workspace_write_on_request(
+    reviewer: str | None,
+    sandbox_key: str,
+    raw_type: str,
+    expected_sandbox: str,
+) -> None:
+    """Explicit --sandbox/--ask-for-approval flags are emitted for all sandbox spellings."""
+    payload: JsonObject = {
+        "approvalPolicy": "on-request",
+        sandbox_key: {"type": raw_type},
+    }
+    expected = ["--sandbox", expected_sandbox, "--ask-for-approval", "on-request"]
+    if reviewer is not None:
+        payload["approvalsReviewer"] = reviewer
+        expected.extend(["-c", f'approvals_reviewer="{reviewer}"'])
+
+    assert fwd._codex_terminal_launch_args_from_settings(payload) == expected
+
+    state = fwd._CodexForwarderState()
+    if sandbox_key == "sandbox":
+        state.note_resume_response({"result": payload})
+    else:
+        state.note_thread_settings_updated({"threadSettings": payload})
+    assert state.terminal_launch_args == expected
+
+
 @pytest.mark.parametrize("field", ["approvalPolicy", "sandboxPolicy", "approvalsReviewer"])
 @pytest.mark.parametrize("value", [{}, [], None, 1, True, "unknown"])
 def test_codex_permission_launch_args_ignore_unsupported_settings(

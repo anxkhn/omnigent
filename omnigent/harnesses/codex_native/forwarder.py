@@ -1705,6 +1705,16 @@ def _error_payload_message(payload: _JsonObject) -> str:
     return "Codex turn ended with an unspecified error."
 
 
+_CODEX_SANDBOX_MODE_BY_TYPE: dict[str, str] = {
+    "read-only": "read-only",
+    "readOnly": "read-only",
+    "workspace-write": "workspace-write",
+    "workspaceWrite": "workspace-write",
+    "danger-full-access": "danger-full-access",
+    "dangerFullAccess": "danger-full-access",
+}
+
+
 def _codex_terminal_launch_args_from_settings(payload: _JsonObject) -> list[str] | None:
     """Convert Codex thread settings into persisted terminal launch args."""
     active_profile = payload.get("activePermissionProfile")
@@ -1738,17 +1748,19 @@ def _codex_terminal_launch_args_from_settings(payload: _JsonObject) -> list[str]
         sandbox_policy = payload.get("sandboxPolicy")
         if sandbox_policy is None:
             sandbox_policy = payload.get("sandbox_policy")
+        if sandbox_policy is None:
+            sandbox_policy = payload.get("sandbox")
         if not isinstance(sandbox_policy, dict):
             return None
-        sandbox_mode = sandbox_policy.get("type")
-        if not isinstance(sandbox_mode, str) or sandbox_mode not in {
-            "read-only",
-            "workspace-write",
-            "danger-full-access",
-        }:
+        raw_sandbox_mode = sandbox_policy.get("type")
+        sandbox_mode = (
+            _CODEX_SANDBOX_MODE_BY_TYPE.get(raw_sandbox_mode)
+            if isinstance(raw_sandbox_mode, str)
+            else None
+        )
+        if sandbox_mode is None:
             return None
-        if approval_policy != "on-request" or sandbox_mode != "workspace-write":
-            args.extend(["--sandbox", sandbox_mode, "--ask-for-approval", approval_policy])
+        args.extend(["--sandbox", sandbox_mode, "--ask-for-approval", approval_policy])
 
     if isinstance(reviewer, str) and reviewer in {"user", "auto_review", "guardian_subagent"}:
         args.extend(["-c", f"approvals_reviewer={json.dumps(reviewer)}"])
