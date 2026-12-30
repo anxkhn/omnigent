@@ -99,6 +99,7 @@ class _Signal:
     command: str
     exit_code: int | None
     output: str
+    raw_output: str = ""
     exit_signal: str | None = None
     process_start_refused: bool = False
 
@@ -133,7 +134,7 @@ class _TerminalMatcher:
 
     name: str
     predicate: Callable[[_Signal], bool]
-    diagnosis: FailureDiagnosis
+    diagnosis: FailureDiagnosis | Callable[[_Signal], FailureDiagnosis]
 
 
 # --- root + --dangerously-skip-permissions -----------------------------------
@@ -185,6 +186,57 @@ _REJECTED_ARGUMENT_MARKERS = (
     "usage: claude",
     "usage: codex",
 )
+# Capture only the long option name, stopping before any ``=value`` payload so
+# credentials or surrounding terminal lines are never copied into the diagnosis.
+_ANSI_SGR = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_REJECTED_LONG_OPTION = re.compile(
+    r"(?P<reason>unknown option|unrecognized option|unexpected argument)"
+    r"(?::[ \t]*|[ \t]+)"
+    r"(?P<quote>['\"`])?(?P<option>--[A-Za-z0-9][A-Za-z0-9_-]{0,63})"
+    r"(?(quote)(?:=[^\s'\"`]*)?(?P=quote)|(?=[=\s,.;:]|$))",
+    re.IGNORECASE,
+)
+_DISABLED_LONG_OPTION = re.compile(
+    r"(?:^|[ \t])(?P<quote>['\"`])?(?P<option>--[A-Za-z0-9][A-Za-z0-9_-]{0,63})"
+    r"(?(quote)(?:=[^\s'\"`]*)?(?P=quote)|(?:=[^\s'\"`]*)?)"
+    r"[ \t]+is disabled by claude_code_",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _diagnose_rejected_arguments(signal: _Signal) -> FailureDiagnosis:
+    raw = _ANSI_SGR.sub("", signal.raw_output)
+    match = _REJECTED_LONG_OPTION.search(raw)
+    if match is not None:
+        option = match.group("option")
+        reason = match.group("reason").lower()
+        cause = (
+            f"The agent CLI exited at startup because it rejected `{option}` ({reason}), "
+            "often from a wrapper script, shell alias, or extra launch arguments "
+            "configured on the host."
+        )
+    elif (disabled := _DISABLED_LONG_OPTION.search(raw)) is not None:
+        option = disabled.group("option")
+        cause = (
+            f"The agent CLI exited at startup because `{option}` is disabled by the "
+            "host environment, often from a wrapper script, shell alias, or extra "
+            "launch arguments configured on the host."
+        )
+    else:
+        cause = (
+            "The agent CLI exited at startup because it did not accept the "
+            "arguments it was started with, often from a wrapper script, shell "
+            "alias, or extra launch arguments configured on the host."
+        )
+    return FailureDiagnosis(
+        title="Agent CLI rejected its launch arguments",
+        cause=cause,
+        remediation=(
+            "Check the agent's launcher and any extra arguments configured on "
+            "the host, then retry."
+        ),
+    )
+
 
 _BACKGROUND_SESSION_REFUSAL = re.compile(
     r"that session is running in the\s+background.*?claude attach.*?claude stop",
@@ -326,18 +378,7 @@ _TERMINAL_EXIT_MATCHERS: tuple[_TerminalMatcher, ...] = (
     _TerminalMatcher(
         "rejected_arguments",
         lambda s: s.output_contains_any(_REJECTED_ARGUMENT_MARKERS),
-        FailureDiagnosis(
-            title="Agent CLI rejected its launch arguments",
-            cause=(
-                "The agent CLI exited at startup because it did not accept the "
-                "arguments it was started with, often from a wrapper script, shell "
-                "alias, or extra launch arguments configured on the host."
-            ),
-            remediation=(
-                "Check the agent's launcher and any extra arguments configured on "
-                "the host, then retry."
-            ),
-        ),
+        _diagnose_rejected_arguments,
     ),
     # The gateway launcher checks the installed Claude Code before it starts it.
     _TerminalMatcher(
@@ -463,16 +504,18 @@ def classify_terminal_failure(
     :returns: A diagnosis when a matcher recognizes the failure, else ``None``
         (the caller falls back to the generic message).
     """
+    raw_output = output or ""
     signal = _Signal(
         command=(command or "").rsplit("/", 1)[-1].lower(),
         exit_code=exit_status,
-        output=(output or "").lower(),
+        output=raw_output.lower(),
+        raw_output=raw_output,
         exit_signal=exit_signal,
         process_start_refused=process_start_refused,
     )
     for matcher in _TERMINAL_EXIT_MATCHERS:
         if matcher.predicate(signal):
-            return matcher.diagnosis
+            return matcher.diagnosis(signal) if callable(matcher.diagnosis) else matcher.diagnosis
     return None
 
 

@@ -118,6 +118,102 @@ def test_classifies_rejected_arguments(command: str, exit_status: int, output: s
     assert diagnosis.category is ErrorCategory.CONFIG
 
 
+@pytest.mark.parametrize(
+    ("command", "exit_status", "output", "expected_option", "expected_reason", "forbidden"),
+    [
+        (
+            "pi",
+            1,
+            "Error: unknown option '--bad-flag'\n",
+            "--bad-flag",
+            "unknown option",
+            (),
+        ),
+        (
+            "claude",
+            1,
+            "error: unknown option '--definitely-not-a-flag=secret-value'\n"
+            "TOKEN=top-secret-line\n",
+            "--definitely-not-a-flag",
+            "unknown option",
+            ("secret-value", "top-secret-line"),
+        ),
+        (
+            "codex",
+            2,
+            "error: unexpected argument '--bogus-opt' found\n\nUsage: codex [OPTIONS]",
+            "--bogus-opt",
+            "unexpected argument",
+            ("Usage: codex",),
+        ),
+        (
+            "claude",
+            1,
+            "unrecognized option: '--maxTokens=tok_live_123'\n",
+            "--maxTokens",
+            "unrecognized option",
+            ("tok_live_123",),
+        ),
+        (
+            "env",
+            0,
+            "'--background' is disabled by CLAUDE_CODE_DISABLE_AGENT_VIEW.\n"
+            "Claude Code exited with code 1",
+            "--background",
+            "disabled",
+            ("exited with code 1",),
+        ),
+        (
+            "codex",
+            2,
+            "error: unexpected argument \x1b[33m--bad-flag\x1b[0m found\n",
+            "--bad-flag",
+            "unexpected argument",
+            ("\x1b",),
+        ),
+    ],
+)
+def test_rejected_arguments_names_rejected_long_option(
+    command: str,
+    exit_status: int,
+    output: str,
+    expected_option: str,
+    expected_reason: str,
+    forbidden: tuple[str, ...],
+) -> None:
+    diagnosis = classify_terminal_failure(command=command, exit_status=exit_status, output=output)
+    assert diagnosis is not None
+    assert diagnosis.title == "Agent CLI rejected its launch arguments"
+    assert diagnosis.category is ErrorCategory.CONFIG
+    assert expected_option in diagnosis.cause
+    assert expected_reason in diagnosis.cause.lower()
+    for leaked in forbidden:
+        assert leaked not in diagnosis.cause
+
+
+@pytest.mark.parametrize(
+    ("command", "exit_status", "output"),
+    [
+        ("codex", 2, "Usage: codex [OPTIONS]\n"),
+        ("pi", 1, "Error: unknown option '-x'\n"),
+        ("pi", 1, "Error: unknown option\n  --help  Show help\n"),
+        ("claude", 1, "error: unknown option '--foo.bar=secret'\n"),
+        ("env", 0, "TOKEN=--private is disabled by CLAUDE_CODE_DISABLE_AGENT_VIEW.\n"),
+    ],
+)
+def test_rejected_arguments_keeps_generic_cause_when_no_long_option_present(
+    command: str, exit_status: int, output: str
+) -> None:
+    diagnosis = classify_terminal_failure(command=command, exit_status=exit_status, output=output)
+    assert diagnosis is not None
+    assert diagnosis.title == "Agent CLI rejected its launch arguments"
+    assert diagnosis.cause == (
+        "The agent CLI exited at startup because it did not accept the "
+        "arguments it was started with, often from a wrapper script, shell "
+        "alias, or extra launch arguments configured on the host."
+    )
+
+
 @pytest.mark.parametrize("exit_status", [0, 1, None])
 def test_classifies_background_session_refusal_even_when_wrapper_exits_zero(
     exit_status: int | None,
