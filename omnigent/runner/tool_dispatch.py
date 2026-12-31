@@ -3547,7 +3547,9 @@ async def _execute_subagent_tool(
         resp: httpx.Response | None = None
         try:
             for _ordinal_attempt in range(_max_ordinal_retries + 1):
-                resp = await server_client.post("/v1/sessions", json=create_body, timeout=30.0)
+                resp = await server_client.post(
+                    "/v1/sessions", json=create_body, timeout=_SESSION_CREATE_TIMEOUT
+                )
                 if (
                     resp.status_code == 409
                     and _auto_ordinal
@@ -4915,7 +4917,7 @@ async def _upload_config_bundle(
             "/v1/sessions",
             data={"metadata": json.dumps(metadata)},
             files={"bundle": (f"{source.name}.tar.gz", bundle_bytes, "application/gzip")},
-            timeout=60.0,
+            timeout=_SESSION_CREATE_TIMEOUT,
         )
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": f"sys_session_create failed: {exc}"})
@@ -10860,7 +10862,7 @@ async def _execute_rest_tool(
             create_resp = await server_client.post(
                 "/v1/sessions",
                 json={"agent_id": resolved_agent_id},
-                timeout=30.0,
+                timeout=_SESSION_CREATE_TIMEOUT,
             )
             if create_resp.status_code not in (200, 201):
                 return (
