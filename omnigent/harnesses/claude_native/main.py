@@ -1125,6 +1125,7 @@ def _claude_model_probe_launch(
     :param stream_input: Send control requests and /model over stdin.
     :returns: ``(command, launch_args)`` shared by discovery and its cache key.
     """
+    from omnigent._platform import resolve_cli_binary
     from omnigent.claude_launcher import resolve_claude_launch
     from omnigent.config import load_effective_config
     from omnigent.harness_startup_config import resolve_harness_args, resolve_harness_command
@@ -1151,7 +1152,10 @@ def _claude_model_probe_launch(
     cfg = load_effective_config()
     command = resolve_harness_command("claude-native", default="claude", cfg=cfg)
     launch_args = resolve_harness_args("claude-native", tuple(args), cfg=cfg)
-    return resolve_claude_launch(command, launch_args)
+    command, launch_args = resolve_claude_launch(command, launch_args)
+    if not os.path.dirname(command) and shutil.which(command) is None:
+        command = resolve_cli_binary(command) or command
+    return command, launch_args
 
 
 def _claude_model_probe_invocation(

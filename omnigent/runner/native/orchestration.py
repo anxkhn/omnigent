@@ -11779,6 +11779,8 @@ async def _auto_create_claude_terminal(
         launch_command = resolve_harness_command(
             "claude-native", default="claude", cfg=_harness_cfg
         )
+        if not os.path.dirname(launch_command) and shutil.which(launch_command) is None:
+            launch_command = resolve_cli_binary(launch_command) or launch_command
         claude_terminal_env_unset = _claude_terminal_env_unset(claude_config)
 
         def claude_terminal_spec(

@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import os
+import shutil
 import tempfile
 
 from omnigent.debug_logging import runner_primary_session_id
@@ -99,6 +100,8 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
                     resolved_claude,
                 )
                 return None
+            if shutil.which(command) is None:
+                command = resolved_claude
     # The helper is not the runner: keep the runner's control-plane credentials out of it.
     env = strip_runner_auth_secrets(os.environ)
     env.update(

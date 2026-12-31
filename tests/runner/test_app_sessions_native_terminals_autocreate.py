@@ -7710,6 +7710,70 @@ async def test_auto_create_claude_terminal_registers_permission_hook(
     assert isinstance(forwarder_kwargs.get("auth"), _RunnerDatabricksAuth)
 
 
+@pytest.mark.asyncio
+async def test_auto_create_claude_terminal_resolves_claude_in_local_bin_off_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Native Claude terminal launch resolves ~/.local/bin/claude when absent from PATH."""
+    fake_home = tmp_path / "home"
+    local_bin = fake_home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    fake_claude = local_bin / "claude"
+    fake_claude.write_text("#!/bin/sh\nexit 0\n")
+    fake_claude.chmod(0o755)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.delenv("OMNIGENT_CLAUDE_PATH", raising=False)
+
+    async def _no_op_forwarder(**_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder",
+        _no_op_forwarder,
+    )
+
+    captured: dict[str, Any] = {}
+
+    class _FakeResourceRegistry(SessionResourceRegistry):
+        terminal_registry = None
+
+        async def launch_required_terminal(
+            self,
+            *,
+            session_id: str,
+            terminal_name: str,
+            session_key: str,
+            spec: Any,
+            resource_role: str | None = None,
+            parent_os_env: Any = None,
+            prepare_terminal: Any = None,
+        ) -> SessionResourceView:
+            del terminal_name, session_key, resource_role, parent_os_env, prepare_terminal
+            captured["spec"] = spec
+            return SessionResourceView(
+                id="terminal_claude_main",
+                type="terminal",
+                session_id=session_id,
+                name="claude:main",
+                metadata={"terminal_name": "claude", "session_key": "main", "running": True},
+            )
+
+    await _auto_create_claude_terminal(
+        "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
+        _FakeResourceRegistry(),
+        lambda _sid, _evt: None,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+        auth_token_factory=lambda: "shared-runner-token",
+    )
+
+    assert captured["spec"].command == str(fake_claude)
+
+
 # ── What a plain claude-native launch must NOT carry ─────────────────
 #
 # A session created without Smart Routing has to launch byte-for-byte like a

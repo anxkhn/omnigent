@@ -13808,6 +13808,33 @@ async def test_probe_claude_model_options_uses_harness_startup_config(
     assert probe.default_model is None
 
 
+def test_claude_model_probe_launch_resolves_claude_in_local_bin_off_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Model probe resolves ~/.local/bin/claude when bare claude is absent from PATH."""
+    fake_home = tmp_path / "home"
+    local_bin = fake_home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    fake_claude = local_bin / "claude"
+    fake_claude.write_text("#!/bin/sh\nexit 0\n")
+    fake_claude.chmod(0o755)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("OMNIGENT_CLAUDE_LAUNCHER", raising=False)
+    monkeypatch.delenv("OMNIGENT_CLAUDE_PATH", raising=False)
+
+    command, _launch_args = claude_native._claude_model_probe_launch(None)
+    assert command == str(fake_claude)
+
+    # An explicit relative path must not fall back to ~/.local/bin/claude.
+    monkeypatch.setenv("OMNIGENT_CLAUDE_PATH", "./claude")
+    rel_command, _ = claude_native._claude_model_probe_launch(None)
+    assert rel_command == "./claude"
+
+
 async def test_probe_claude_model_options_resolves_each_alias_via_the_harness(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
