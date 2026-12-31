@@ -80,6 +80,24 @@ class CodexWorkerLaunch:
         cleanup_private_tmpdir(tmpdir)
 
 
+def _codex_read_roots(codex_path: str) -> list[Path]:
+    """Return safe read roots for *codex_path* without widening to $HOME or /."""
+    roots = [_FRAMEWORK_PACKAGE_ROOT]
+    codex_dir = Path(codex_path).resolve(strict=False).parent
+    try:
+        home = Path(os.path.expanduser("~")).resolve(strict=False)
+        if not home.is_absolute() or str(home) in ("", "/"):
+            home = None
+    except (OSError, RuntimeError):
+        home = None
+    too_broad = str(codex_dir) == "/" or (
+        home is not None and (home == codex_dir or codex_dir in home.parents)
+    )
+    if not too_broad:
+        roots.insert(0, codex_dir)
+    return roots
+
+
 def prepare_codex_catalog_probe(
     *,
     codex_path: str,
@@ -96,8 +114,7 @@ def prepare_codex_catalog_probe(
         if not policy.active:
             raise OSError("brokered Codex catalog probe requires an active sandbox")
 
-        codex_dir = Path(codex_path).resolve(strict=False).parent
-        policy = with_additional_read_roots(policy, [codex_dir, _FRAMEWORK_PACKAGE_ROOT])
+        policy = with_additional_read_roots(policy, _codex_read_roots(codex_path))
         policy = with_additional_write_roots(policy, [codex_home])
         policy = replace(
             policy,
@@ -199,8 +216,7 @@ def prepare_codex_worker(
         broker_proxy = CredentialProxySpec(entries=bindings)
 
     with harness_sandbox_preparation():
-        codex_dir = Path(codex_path).resolve(strict=False).parent
-        policy = with_additional_read_roots(policy, [codex_dir, _FRAMEWORK_PACKAGE_ROOT])
+        policy = with_additional_read_roots(policy, _codex_read_roots(codex_path))
         if skills_dir is not None:
             policy = with_additional_read_roots(policy, [skills_dir])
         policy = with_additional_write_roots(policy, [codex_home])

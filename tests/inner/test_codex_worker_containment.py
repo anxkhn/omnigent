@@ -1224,3 +1224,72 @@ def test_real_seatbelt_worker_reads_only_public_signer_state_and_relay_network(
         signer_private.rmdir()
 
     assert completed.returncode == 0, completed.stderr
+
+
+def test_prepare_codex_worker_home_symlink_and_direct_binary_do_not_widen_home(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """prepare_codex_worker handles ~/.local/bin symlink and ~/codex without granting $HOME."""
+    from unittest.mock import patch
+
+    from omnigent.inner.seatbelt_sandbox import SeatbeltSandboxBackend
+
+    fake_home = tmp_path / "home"
+    local_bin = fake_home / ".local" / "bin"
+    install_dir = fake_home / ".local" / "share" / "codex"
+    local_bin.mkdir(parents=True)
+    install_dir.mkdir(parents=True)
+    real_codex = install_dir / "codex"
+    real_codex.write_text("#!/bin/sh\nexit 0\n")
+    real_codex.chmod(0o755)
+    symlink_codex = local_bin / "codex"
+    symlink_codex.symlink_to(real_codex)
+    direct_codex = fake_home / "codex"
+    direct_codex.write_text("#!/bin/sh\nexit 0\n")
+    direct_codex.chmod(0o755)
+    cwd = tmp_path / "workspace"
+    cwd.mkdir()
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    topmost_str = "/" + str(fake_home).lstrip("/").split("/", 1)[0]
+    captured_policies: list[SandboxPolicy] = []
+
+    def _create_launcher(target: str, policy: SandboxPolicy, **_kwargs: object) -> str:
+        del target
+        captured_policies.append(policy)
+        launcher = tmp_path / f"launcher-{len(captured_policies)}"
+        launcher.touch()
+        return str(launcher)
+
+    monkeypatch.setattr(
+        "omnigent.inner.codex_worker.resolve_sandbox",
+        Mock(side_effect=lambda *_a, **_kw: _active_policy(cwd)),
+    )
+    monkeypatch.setattr(
+        "omnigent.inner.codex_worker.get_backend",
+        Mock(return_value=SeatbeltSandboxBackend()),
+    )
+    monkeypatch.setattr("omnigent.inner.codex_worker.create_exec_launcher", _create_launcher)
+
+    with patch(
+        "omnigent.inner.seatbelt_sandbox._UNSAFE_WIDEN_ANCESTORS",
+        frozenset({topmost_str}),
+    ):
+        for binary in (symlink_codex, direct_codex):
+            worker = prepare_codex_worker(
+                codex_path=str(binary),
+                cwd=cwd,
+                codex_home=codex_home,
+                os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="darwin_seatbelt")),
+                spawn_env_names=["PATH", "CODEX_HOME"],
+            )
+            worker.close()
+
+    symlink_roots = captured_policies[0].read_roots or []
+    direct_roots = captured_policies[1].read_roots or []
+    assert install_dir.resolve(strict=False) in symlink_roots
+    assert fake_home.resolve(strict=False) not in symlink_roots
+    assert fake_home.resolve(strict=False) not in direct_roots

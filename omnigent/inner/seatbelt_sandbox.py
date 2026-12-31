@@ -569,8 +569,15 @@ class SeatbeltSandboxBackend(SandboxBackend):
     ) -> str:
         """Build the SBPL profile for :meth:`wrap_launcher_argv`."""
         cwd_resolved = cwd.resolve(strict=False)
-        extra_read_paths = _ensure_executable_visible(
-            argv, cwd_resolved, policy_read_roots=policy.read_roots or []
+        # When argv[0] is the target binary itself (e.g. a probe call before creating
+        # the exec launcher), _target_visibility_grants computes its narrow grants.
+        is_direct_target = target is not None and bool(argv) and argv[0] == target
+        extra_read_paths = (
+            []
+            if is_direct_target
+            else _ensure_executable_visible(
+                argv, cwd_resolved, policy_read_roots=policy.read_roots or []
+            )
         )
         covered_prefixes: list[Path] = [Path(p) for p in _DEFAULT_READ_SUBPATHS]
         covered_prefixes.append(cwd_resolved)
@@ -1378,6 +1385,10 @@ def _ensure_executable_visible(
             if install_root is None:
                 exe_resolved_inner = exe.resolve(strict=False)
                 if exe_resolved_inner != exe:
+                    if exe.is_symlink() and any(
+                        _is_within_literal(exe_resolved_inner, root) for root in covered_prefixes
+                    ):
+                        return
                     install_root = _interpreter_install_root(exe_resolved_inner)
             if install_root is not None and str(install_root) not in _UNSAFE_WIDEN_ANCESTORS:
                 if any(_is_within_literal(install_root, root) for root in covered_prefixes):

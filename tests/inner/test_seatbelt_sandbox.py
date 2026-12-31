@@ -1814,6 +1814,101 @@ def test_ensure_executable_visible_still_raises_for_non_python_home_layouts(
     )
 
 
+def test_ensure_executable_visible_allows_home_symlink_to_covered_target(
+    tmp_path: Path,
+) -> None:
+    """A HOME symlink whose target is already covered needs no ancestor widening."""
+    fake_users = tmp_path / "fake-users"
+    local_bin = fake_users / "alice" / ".local" / "bin"
+    install_dir = fake_users / "alice" / ".local" / "share" / "codex"
+    local_bin.mkdir(parents=True)
+    install_dir.mkdir(parents=True)
+    real_codex = install_dir / "codex"
+    real_codex.write_text("#!/bin/sh\n")
+    real_codex.chmod(0o755)
+    symlink_codex = local_bin / "codex"
+    symlink_codex.symlink_to(real_codex)
+    cwd = tmp_path / "workspace"
+    cwd.mkdir()
+
+    topmost_str = "/" + str(fake_users).lstrip("/").split("/", 1)[0]
+    with patch(
+        "omnigent.inner.seatbelt_sandbox._UNSAFE_WIDEN_ANCESTORS",
+        frozenset({topmost_str}),
+    ):
+        extras = _ensure_executable_visible(
+            [str(symlink_codex), "app-server"],
+            cwd.resolve(strict=False),
+            policy_read_roots=[install_dir.resolve(strict=False)],
+        )
+
+    assert extras == []
+
+
+def test_profile_allows_home_target_symlink_and_direct_binary_without_widening(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When argv[0] == target under an unsafe ancestor, emit narrow target grants only."""
+    fake_home = tmp_path / "home"
+    local_bin = fake_home / ".local" / "bin"
+    install_dir = fake_home / ".local" / "share" / "codex"
+    local_bin.mkdir(parents=True)
+    install_dir.mkdir(parents=True)
+    real_codex = install_dir / "codex"
+    real_codex.write_text("#!/bin/sh\n")
+    real_codex.chmod(0o755)
+    symlink_codex = local_bin / "codex"
+    symlink_codex.symlink_to(real_codex)
+    direct_codex = fake_home / "codex"
+    direct_codex.write_text("#!/bin/sh\n")
+    direct_codex.chmod(0o755)
+    cwd = tmp_path / "workspace"
+    cwd.mkdir()
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    topmost_str = "/" + str(fake_home).lstrip("/").split("/", 1)[0]
+    backend = SeatbeltSandboxBackend()
+    policy = SandboxPolicy(
+        active=True,
+        backend_type="darwin_seatbelt",
+        read_roots=[install_dir.resolve(strict=False)],
+        write_roots=[cwd.resolve(strict=False)],
+        write_files=[],
+        allow_network=False,
+    )
+    with patch(
+        "omnigent.inner.seatbelt_sandbox._UNSAFE_WIDEN_ANCESTORS",
+        frozenset({topmost_str}),
+    ):
+        symlink_profile = backend._profile(
+            [str(symlink_codex), "app-server"],
+            policy,
+            cwd,
+            target=str(symlink_codex),
+        )
+        direct_policy = SandboxPolicy(
+            active=True,
+            backend_type="darwin_seatbelt",
+            read_roots=[],
+            write_roots=[cwd.resolve(strict=False)],
+            write_files=[],
+            allow_network=False,
+        )
+        direct_profile = backend._profile(
+            [str(direct_codex), "app-server"],
+            direct_policy,
+            cwd,
+            target=str(direct_codex),
+        )
+
+    assert f'(subpath "{topmost_str}")' not in symlink_profile
+    assert f'(literal "{symlink_codex}")' in symlink_profile
+    assert f'(subpath "{topmost_str}")' not in direct_profile
+    assert f'(subpath "{fake_home.resolve(strict=False)}")' not in direct_profile
+    assert f'(literal "{direct_codex.resolve(strict=False)}")' in direct_profile
+
+
 def test_h4_resolve_root_does_not_expand_env_vars_and_warns(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
