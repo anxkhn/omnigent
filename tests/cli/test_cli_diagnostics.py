@@ -741,6 +741,85 @@ def test_main_reports_unknown_command_without_recovery_hint(
     assert "stale host processes" not in output
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--version"],
+        ["version"],
+        ["host", "status"],
+        ["host", "--", "status"],
+        ["host", "--server", "https://example.test", "status"],
+        ["host", "--server=https://example.test", "status"],
+        ["host", "status", "--json", "--all"],
+    ],
+)
+def test_main_skips_cli_log_creation_for_version_and_host_status(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, argv: list[str]
+) -> None:
+    """``omnigent version`` and ``omnigent host status`` do not create ``cli-*.log`` files."""
+    import omnigent.cli as cli
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(sys, "argv", ["omnigent", *argv])
+    called_args: list[list[str]] = []
+    monkeypatch.setattr(cli, "cli", lambda *, args, **_kwargs: called_args.append(list(args)))
+
+    cli.main()
+
+    assert called_args == [argv]
+    log_dirs = (
+        tmp_path / "data" / "logs" / "cli",
+        tmp_path / ".omnigent" / "logs" / "cli",
+    )
+    created_logs = [p for d in log_dirs if d.exists() for p in d.glob("cli-*.log")]
+    assert created_logs == []
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["host"],
+        ["host", "stop"],
+        ["host", "--server", "status", "stop"],
+    ],
+)
+def test_is_read_only_cli_probe_rejects_non_status_host_commands(argv: list[str]) -> None:
+    """Non-status host subcommands and option values named ``status`` still log."""
+    import omnigent.cli as cli
+
+    assert cli._is_read_only_cli_probe(argv) is False
+
+
+def test_main_host_status_preserves_transport_error_exit_code_without_log(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``omnigent host status`` retains main()'s transport-error handling while skipping logs."""
+    import contextlib
+    import io
+
+    import httpx
+
+    import omnigent.cli as cli
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(sys, "argv", ["omnigent", "host", "status"])
+
+    def _boom(*_args: object, **_kwargs: object) -> None:
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(cli, "cli", _boom)
+
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr), pytest.raises(SystemExit) as excinfo:
+        cli.main()
+
+    assert excinfo.value.code == 75
+    log_dir = tmp_path / "data" / "logs" / "cli"
+    assert not log_dir.exists() or list(log_dir.glob("cli-*.log")) == []
+
+
 def test_daemon_exit_error_carries_server_log_tail(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

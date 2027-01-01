@@ -2350,6 +2350,26 @@ _CLICK_SUBCOMMANDS: frozenset[str] = frozenset(
 )
 
 
+def _is_read_only_cli_probe(argv: list[str]) -> bool:
+    """Return True for read-only CLI probes (``host status``) that should not
+    create per-invocation ``cli-*.log`` files."""
+    if not argv or argv[0] != "host":
+        return False
+    index = 1
+    while index < len(argv):
+        token = argv[index]
+        if token == "--":
+            return index + 1 < len(argv) and argv[index + 1] == "status"
+        if token == "--server":
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        return token == "status"
+    return False
+
+
 def _should_skip_update_check(argv: list[str]) -> bool:
     """Decide whether the update notice should be suppressed for *argv*.
 
@@ -2548,7 +2568,7 @@ def main() -> None:
     # (conversation JSON) and --debug-events (SSE tape) are off.
     # Skip for pure help/version so quick invocations don't create
     # log litter.
-    if argv[0] in {"--help", "-h", "--version"}:
+    if argv[0] in {"--help", "-h", "--version", "version"}:
         cli(args=argv)
         return
 
@@ -2562,7 +2582,8 @@ def main() -> None:
         suppresses_recovery_hint,
     )
 
-    setup_cli_logging(argv)
+    if not _is_read_only_cli_probe(argv):
+        setup_cli_logging(argv)
 
     # Do not recommend the off-switch when it is already running. Commands
     # unrelated to runner startup are excluded to avoid a misleading hint.
