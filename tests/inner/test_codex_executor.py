@@ -5241,6 +5241,103 @@ def test_populate_codex_home_config_does_not_overwrite_existing(tmp_path: Path) 
     assert not (target / "auth.json").is_symlink()
 
 
+def test_populate_codex_home_config_refreshes_permission_defaults(tmp_path: Path) -> None:
+    """Re-populating a reused private CODEX_HOME refreshes top-level permission defaults
+    from host config.toml without clobbering unrelated session-local settings."""
+    import tomllib
+
+    from omnigent.inner.codex_executor import _populate_codex_home_config
+
+    source = tmp_path / "source_codex"
+    target = tmp_path / "private_codex"
+    source.mkdir()
+    target.mkdir()
+    (source / "config.toml").write_text(
+        'approval_policy = "on-request"\nsandbox_mode = "read-only"\nmodel = "gpt-5.4"\n',
+        encoding="utf-8",
+    )
+    _populate_codex_home_config(target, source)
+
+    # Simulate a session-local override to an unrelated key in the reused home.
+    (target / "config.toml").write_text(
+        'approval_policy = "on-request"\nsandbox_mode = "read-only"\nmodel = "gpt-5.4-mini"\n',
+        encoding="utf-8",
+    )
+
+    # Host config updates permission defaults.
+    (source / "config.toml").write_text(
+        'approval_policy = "never"\n'
+        'sandbox_mode = "workspace-write"\n'
+        'approvals_reviewer = "user"\n'
+        'default_permissions = ":workspace"\n'
+        'model = "gpt-5.4"\n',
+        encoding="utf-8",
+    )
+    _populate_codex_home_config(target, source)
+
+    updated = tomllib.loads((target / "config.toml").read_text(encoding="utf-8"))
+    assert updated["approval_policy"] == "never"
+    assert updated["sandbox_mode"] == "workspace-write"
+    assert updated["approvals_reviewer"] == "user"
+    assert updated["default_permissions"] == ":workspace"
+    assert updated["model"] == "gpt-5.4-mini"
+
+    # Removing permission keys from host config removes them from the reused copy too.
+    (source / "config.toml").write_text(
+        'approval_policy = "on-request"\nmodel = "gpt-5.4"\n',
+        encoding="utf-8",
+    )
+    _populate_codex_home_config(target, source)
+
+    cleaned = tomllib.loads((target / "config.toml").read_text(encoding="utf-8"))
+    assert cleaned == {"approval_policy": "on-request", "model": "gpt-5.4-mini"}
+
+    # Boolean TOML values do not crash refresh.
+    (source / "config.toml").write_text(
+        "approval_policy = true\n",
+        encoding="utf-8",
+    )
+    _populate_codex_home_config(target, source)
+    assert tomllib.loads((target / "config.toml").read_text(encoding="utf-8")) == {
+        "approval_policy": True,
+        "model": "gpt-5.4-mini",
+    }
+
+    # Removing the host config file clears stale permission defaults while keeping session keys.
+    (source / "config.toml").unlink()
+    _populate_codex_home_config(target, source)
+    assert tomllib.loads((target / "config.toml").read_text(encoding="utf-8")) == {
+        "model": "gpt-5.4-mini",
+    }
+
+
+def test_populate_codex_home_config_skips_refresh_during_pending_profile_update(
+    tmp_path: Path,
+) -> None:
+    """An unrecovered ``.omnigent-config-profile.toml`` pending update blocks permission
+    refresh so profile recovery sees the expected config unchanged."""
+    import tomllib
+
+    from omnigent.inner.codex_executor import _populate_codex_home_config
+
+    source = tmp_path / "source_codex"
+    target = tmp_path / "private_codex"
+    source.mkdir()
+    target.mkdir()
+    (source / "config.toml").write_text('approval_policy = "on-request"\n', encoding="utf-8")
+    (target / "config.toml").write_text('approval_policy = "never"\n', encoding="utf-8")
+    (target / ".omnigent-config-profile.toml").write_text(
+        '[pending]\napproval_policy = "never"\n',
+        encoding="utf-8",
+    )
+
+    _populate_codex_home_config(target, source)
+
+    assert tomllib.loads((target / "config.toml").read_text(encoding="utf-8")) == {
+        "approval_policy": "never",
+    }
+
+
 @pytest.mark.parametrize(
     "provider_config",
     [

@@ -260,6 +260,12 @@ _CODEX_MINIMAL_CONFIG_ENV = "HARNESS_CODEX_MINIMAL_CONFIG"
 _CODEX_MINIMAL_CONFIG_KEYS = ("model_provider", "model_providers", "profiles")
 # A CLI that owns its config also keeps its model and profile selection.
 _CLI_OWNED_MINIMAL_CONFIG_KEYS = (*_CODEX_MINIMAL_CONFIG_KEYS, "model", "profile")
+_CODEX_PERMISSION_DEFAULT_KEYS = (
+    "approval_policy",
+    "sandbox_mode",
+    "approvals_reviewer",
+    "default_permissions",
+)
 _CODEX_PROVIDER_CONFIG_PREFIX = "model_providers."
 _BROKERED_CODEX_PROVIDER_NAME = "omnigent_brokered"
 _GATEWAY_CODEX_PROVIDER_NAME = "omnigent_databricks"
@@ -1448,10 +1454,19 @@ def _populate_codex_home_config(
             # below from trusted generated overrides instead of copying it.
             continue
         source_file = source_dir / filename
-        if not source_file.is_file():
-            continue
         dest_path = target_dir / filename
+        if not source_file.is_file():
+            if (
+                filename == "config.toml"
+                and not minimal_config
+                and dest_path.is_file()
+                and not dest_path.is_symlink()
+            ):
+                _refresh_codex_permission_defaults(target_dir, None, dest_path)
+            continue
         if dest_path.exists() or dest_path.is_symlink():
+            if filename == "config.toml" and not minimal_config and not dest_path.is_symlink():
+                _refresh_codex_permission_defaults(target_dir, source_file, dest_path)
             continue
         if minimal_config and filename == "config.toml":
             import tomlkit
@@ -1482,6 +1497,69 @@ def _populate_codex_home_config(
                 )
                 if catalog_path is not None:
                     set_codex_model_catalog_path(dest_path, catalog_path)
+
+
+def _has_pending_codex_config_profile(codex_home: Path) -> bool:
+    """Return True when a profile journal has an unrecovered ``pending`` update."""
+    state_path = codex_home / ".omnigent-config-profile.toml"
+    if not state_path.exists():
+        return False
+    import tomlkit
+    from tomlkit.exceptions import TOMLKitError
+
+    try:
+        state = tomlkit.parse(state_path.read_text(encoding="utf-8")).unwrap()
+    except (OSError, UnicodeDecodeError, TOMLKitError):
+        return True
+    return isinstance(state, dict) and "pending" in state
+
+
+def _refresh_codex_permission_defaults(
+    target_dir: Path, source_file: Path | None, dest_path: Path
+) -> None:
+    """Refresh top-level permission defaults in a reused private ``config.toml``
+    from *source_file* (or clear them if the host file was removed), without
+    clobbering unrelated per-session keys.
+
+    Host permission defaults take precedence over stale permission values in the
+    reused private copy. Refresh is skipped while ``.omnigent-config-profile.toml``
+    has a ``pending`` update so interrupted profile recovery sees the expected
+    base or target config unchanged.
+    """
+    if not dest_path.is_file() or _has_pending_codex_config_profile(target_dir):
+        return
+    import tomlkit
+    from tomlkit.exceptions import TOMLKitError
+
+    try:
+        source_unwrapped = (
+            tomlkit.parse(source_file.read_text(encoding="utf-8")).unwrap()
+            if source_file is not None
+            else {}
+        )
+        dest_config = tomlkit.parse(dest_path.read_text(encoding="utf-8"))
+        dest_unwrapped = dest_config.unwrap()
+    except (OSError, UnicodeDecodeError, TOMLKitError) as exc:
+        logger.warning(
+            "could not refresh Codex permission defaults in %s (%s); keeping existing config",
+            dest_path,
+            exc,
+        )
+        return
+
+    changed = False
+    for key in _CODEX_PERMISSION_DEFAULT_KEYS:
+        if key in source_unwrapped:
+            source_value = source_unwrapped[key]
+            if key not in dest_unwrapped or dest_unwrapped[key] != source_value:
+                dest_config[key] = source_value
+                changed = True
+        elif key in dest_unwrapped:
+            del dest_config[key]
+            changed = True
+
+    if changed:
+        _write_private_config(target_dir, tomlkit.dumps(dest_config))
 
 
 def materialize_codex_provider_config(
