@@ -13833,6 +13833,11 @@ def _sub_agent_bundle_workdir(parent_entry: Any, parent_spec: Any, child_spec: A
     return workdir if workdir.is_dir() else None
 
 
+_CLAUDE_NATIVE_UI_SPEC_NAME = "claude-native-ui"
+_CLAUDE_BUILTIN_SUBAGENTS = frozenset({"Explore", "general-purpose"})
+_logged_builtin_subagent_misses: set[tuple[str, str]] = set()
+
+
 def _resolve_sub_agent_spec_entry(parent_entry: Any, sub_agent_name: str) -> ResolvedSpec | None:
     """Resolve a sub-agent by name into a spec entry rooted at its own bundle dir.
 
@@ -13851,14 +13856,29 @@ def _resolve_sub_agent_spec_entry(parent_entry: Any, sub_agent_name: str) -> Res
     parent_spec = _unwrap_resolved_spec(parent_entry)
     child_spec = _find_spec_by_name(parent_spec, sub_agent_name)
     if child_spec is None:
-        # Runner callers refuse the miss (SUB_AGENT_UNRESOLVED) unless the
-        # session is a native transcript mirror that keeps its owner's spec.
-        _logger.warning(
-            "Sub-agent %r not found under spec %r; no workdir resolved",
-            sub_agent_name,
-            getattr(parent_spec, "name", None),
-            extra={"session_id": runner_primary_session_id()},
-        )
+        parent_name = getattr(parent_spec, "name", None)
+        if (
+            parent_name == _CLAUDE_NATIVE_UI_SPEC_NAME
+            and sub_agent_name in _CLAUDE_BUILTIN_SUBAGENTS
+        ):
+            miss_key = (parent_name, sub_agent_name)
+            if miss_key not in _logged_builtin_subagent_misses:
+                _logged_builtin_subagent_misses.add(miss_key)
+                _logger.debug(
+                    "Sub-agent %r not found under spec %r; no workdir resolved",
+                    sub_agent_name,
+                    parent_name,
+                    extra={"session_id": runner_primary_session_id()},
+                )
+        else:
+            # Runner callers refuse the miss (SUB_AGENT_UNRESOLVED) unless the
+            # session is a native transcript mirror that keeps its owner's spec.
+            _logger.warning(
+                "Sub-agent %r not found under spec %r; no workdir resolved",
+                sub_agent_name,
+                parent_name,
+                extra={"session_id": runner_primary_session_id()},
+            )
         return None
     return ResolvedSpec(
         spec=child_spec,

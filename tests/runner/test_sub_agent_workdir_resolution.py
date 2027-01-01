@@ -16,6 +16,7 @@ with the parent's.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -181,6 +182,55 @@ def test_bare_parent_spec_yields_child_without_workdir(bundle: Path) -> None:
 
     assert resolved is not None
     assert resolved.workdir is None
+
+
+def test_builtin_claude_subagents_under_claude_native_ui_log_debug_once(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Built-in Claude Code subagents under claude-native-ui log at DEBUG once, not WARNING."""
+    import omnigent.runner.native.orchestration as orch
+
+    monkeypatch.setattr(orch, "_logged_builtin_subagent_misses", set())
+    parent = ResolvedSpec(spec=AgentSpec(spec_version=1, name="claude-native-ui"), workdir=None)
+
+    with caplog.at_level(logging.DEBUG, logger="omnigent.runner.app"):
+        results = [
+            _resolve_sub_agent_spec_entry(parent, name)
+            for name in ("Explore", "general-purpose", "Explore", "general-purpose")
+        ]
+
+    assert results == [None, None, None, None]
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    debugs = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.DEBUG and "not found under spec" in r.message
+    ]
+    assert warnings == []
+    assert len(debugs) == 2
+
+
+def test_unresolved_subagent_still_warns_for_unknown_name_or_real_spec(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Unknown subagent names or built-in names under non-native specs still emit WARNING."""
+    native_parent = ResolvedSpec(
+        spec=AgentSpec(spec_version=1, name="claude-native-ui"),
+        workdir=None,
+    )
+    custom_parent = ResolvedSpec(spec=AgentSpec(spec_version=1, name="custom-agent"), workdir=None)
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.runner.app"):
+        assert _resolve_sub_agent_spec_entry(native_parent, "unknown-subagent") is None
+        assert _resolve_sub_agent_spec_entry(custom_parent, "Explore") is None
+
+    warnings = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "not found under spec" in r.message
+    ]
+    assert len(warnings) == 2
 
 
 # ── _resolved_workdir_for_spec ────────────────────────────────
