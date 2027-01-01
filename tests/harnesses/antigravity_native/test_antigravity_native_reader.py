@@ -2421,6 +2421,160 @@ async def test_stream_status_running_then_idle(
     assert sink.message_roles() == ["user", "assistant"]
 
 
+@pytest.mark.asyncio
+async def test_stream_mid_turn_narration_does_not_close_running_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """Mid-turn DONE narration while cascade is still RUNNING must not emit idle."""
+    user = _load("user_input")
+    narration = _done_planner("Checking files now...", step_index=1)
+    running_frame = {
+        **_frame([user, narration]),
+        "status": "CASCADE_RUN_STATUS_RUNNING",
+    }
+    sink = _PostSink()
+
+    await _run_stream(
+        bridge_dir=_bridge_dir(tmp_path),
+        sink=sink,
+        stream=_FrameScript([_frame([user]), running_frame]),
+        poll_steps=_StepScript([[]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+    )
+
+    assert sink.statuses() == ["running"]
+
+
+@pytest.mark.asyncio
+async def test_process_stream_step_does_not_close_turn_by_default() -> None:
+    """Direct _process_stream_step defaults to close_on_reply=False for stripped stream frames."""
+    posted: list[dict[str, object]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/events"):
+            posted.append(json.loads(req.content))
+            return httpx.Response(202, json={"queued": True})
+        return httpx.Response(404)
+
+    async def noop_interaction(_c: Any, _p: Any, _pending: Any) -> None:
+        return None
+
+    state = reader._ReaderState(seen=set(), interacted=set())
+    user_step = _load("user_input")
+    streamed_planner_step = _done_planner("Checking files now...", step_index=1)
+    async with httpx.AsyncClient(
+        base_url="http://omnigent.local", transport=httpx.MockTransport(handler)
+    ) as client:
+        await reader._process_stream_step(
+            user_step,
+            client=client,
+            session_id="conv_agy_parent",
+            cascade_id="cascade-1",
+            state=state,
+            on_pending_interaction=noop_interaction,
+        )
+        await reader._process_stream_step(
+            streamed_planner_step,
+            client=client,
+            session_id="conv_agy_parent",
+            cascade_id="cascade-1",
+            state=state,
+            on_pending_interaction=noop_interaction,
+        )
+
+    statuses = [e["data"]["status"] for e in posted if e.get("type") == "external_session_status"]
+    assert statuses == ["running"]
+    assert state.turn_active is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty_idle_frame", [False, True])
+async def test_stream_running_final_reply_closes_on_subsequent_idle_frame(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+    empty_idle_frame: bool,
+) -> None:
+    """A final reply in a RUNNING frame closes with completion when the IDLE frame arrives."""
+    user = _load("user_input")
+    answer = _done_planner("All done.", step_index=1)
+    completions: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        reader,
+        "record_completed_agy_turn",
+        lambda _bridge, *, cascade_id, last_user_input_time: completions.append(
+            (cascade_id, last_user_input_time)
+        ),
+    )
+    idle_frame = (
+        {"status": "CASCADE_RUN_STATUS_IDLE"}
+        if empty_idle_frame
+        else {**_frame([user, answer]), "status": "CASCADE_RUN_STATUS_IDLE"}
+    )
+    frames = [
+        {**_frame([user]), "status": "CASCADE_RUN_STATUS_RUNNING"},
+        {**_frame([user, answer]), "status": "CASCADE_RUN_STATUS_RUNNING"},
+        idle_frame,
+    ]
+    sink = _PostSink()
+
+    await _run_stream(
+        bridge_dir=_bridge_dir(tmp_path),
+        sink=sink,
+        stream=_FrameScript(frames),
+        poll_steps=_StepScript([[]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+    )
+
+    assert sink.statuses() == ["running", "idle"]
+    assert sink.message_roles() == ["user", "assistant"]
+    assert len(completions) == 1
+
+
+@pytest.mark.asyncio
+async def test_stream_mid_turn_narration_then_tool_then_final_answer_emits_one_idle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """Mid-turn narration + tool + final answer emits RUNNING once and IDLE only at the end."""
+    user = _load("user_input")
+    narration = _done_planner("Checking files now...", step_index=1)
+    tool_step = {
+        "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "metadata": {
+            "sourceTrajectoryStepInfo": {"trajectoryId": "traj-1", "stepIndex": 2},
+            "toolCall": {"id": "call_1"},
+        },
+    }
+    answer = _done_planner("Here is the result.", step_index=3)
+    frames = [
+        {**_frame([user]), "status": "CASCADE_RUN_STATUS_RUNNING"},
+        {**_frame([user, narration]), "status": "CASCADE_RUN_STATUS_RUNNING"},
+        {**_frame([user, narration, tool_step]), "status": "CASCADE_RUN_STATUS_RUNNING"},
+        {**_frame([user, narration, tool_step, answer]), "status": "CASCADE_RUN_STATUS_RUNNING"},
+        {**_frame([user, narration, tool_step, answer]), "status": "CASCADE_RUN_STATUS_IDLE"},
+    ]
+    sink = _PostSink()
+
+    await _run_stream(
+        bridge_dir=_bridge_dir(tmp_path),
+        sink=sink,
+        stream=_FrameScript(frames),
+        poll_steps=_StepScript([[]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+    )
+
+    assert sink.statuses() == ["running", "idle"]
+    assert sink.message_roles() == ["user", "assistant", "assistant"]
+
+
 # ---------------------------------------------------------------------------
 # Stream mode: /clear-rotation guard (design §10.5)
 # ---------------------------------------------------------------------------

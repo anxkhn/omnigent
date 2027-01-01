@@ -1523,6 +1523,7 @@ async def supervise_reader(
         # Finish the old turn's cleanup before awaiting the post: the body may open
         # a newer turn meanwhile, and its state must survive.
         state.turn_active = False
+        state.pending_reply_close = False
         state.active_turn_cascade_id = None
         state.active_turn_input_at = None
         state.planner_seen_for_turn = False
@@ -1731,6 +1732,7 @@ class _ReaderState:
     delta_chunks: dict[int, int] = field(default_factory=dict)
     reasoning_prefixes: dict[int, str] = field(default_factory=dict)
     turn_active: bool = False
+    pending_reply_close: bool = False
     active_turn_cascade_id: str | None = None
     active_turn_input_at: str | None = None
     turn_completion_recorder: Callable[[str, str], None] | None = None
@@ -1918,6 +1920,8 @@ async def _stream_loop(
             # which lists every live root cascade); on detection ``supervise_reader``
             # flips this loop's ``stop`` and returns the new cascade id so
             # :func:`run_reader_with_bridge` rotates the Omnigent session + rebinds.
+            frame_status = frame.get("status")
+            close_on_reply = frame_status != _CASCADE_RUN_STATUS_RUNNING
             for step in _frame_steps(frame):
                 await _process_stream_step(
                     step,
@@ -1926,6 +1930,14 @@ async def _stream_loop(
                     cascade_id=cascade_id,
                     state=state,
                     on_pending_interaction=on_pending_interaction,
+                    close_on_reply=close_on_reply,
+                )
+            if frame_status == _CASCADE_RUN_STATUS_IDLE and state.pending_reply_close:
+                await _close_pending_reply_turn(
+                    client=client,
+                    session_id=session_id,
+                    cascade_id=cascade_id,
+                    state=state,
                 )
         # Backoff before re-opening the stream so an immediate clean trailer
         # (no frames) cannot busy-spin re-POSTing at zero delay. Skipped when
@@ -2015,6 +2027,7 @@ async def _process_committed_step(
     """
     key = _step_key(step)
     if key not in state.seen:
+        state.pending_reply_close = False
         was_turn_active = state.turn_active
         if _is_user_turn_step(step):
             # Every user input starts its own planner and interrupt state, steers included.
@@ -2096,6 +2109,9 @@ async def _process_committed_step(
             state.active_turn_input_at = None
             state.planner_seen_for_turn = False
             state.cancelled_tool_for_turn = False
+            state.pending_reply_close = False
+        elif state.turn_active and not close_on_reply and _is_assistant_text_close_step(step):
+            state.pending_reply_close = True
         # Telemetry: model-change detection on USER_INPUT (design §10.4).
         await _maybe_emit_model_change(
             step,
@@ -2574,6 +2590,31 @@ def _is_settled(step: dict[str, object]) -> bool:
     return step.get("status") in _TERMINAL_STATUSES
 
 
+async def _close_pending_reply_turn(
+    *,
+    client: httpx.AsyncClient,
+    session_id: str,
+    cascade_id: str,
+    state: _ReaderState,
+) -> None:
+    """Close a turn whose final text reply arrived while the cascade was still RUNNING."""
+    if not (state.turn_active and state.pending_reply_close):
+        return
+    completion_cascade_id = state.active_turn_cascade_id or cascade_id
+    user_input_at = state.active_turn_input_at
+    state.pending_reply_close = False
+    state.turn_active = False
+    state.active_turn_cascade_id = None
+    state.active_turn_input_at = None
+    state.planner_seen_for_turn = False
+    state.cancelled_tool_for_turn = False
+    if user_input_at is not None and state.turn_completion_recorder is not None:
+        await asyncio.to_thread(
+            state.turn_completion_recorder, completion_cascade_id, user_input_at
+        )
+    await _post_event(client, session_id, _status_event(_STATUS_IDLE))
+
+
 async def _process_stream_step(
     step: dict[str, object],
     *,
@@ -2582,6 +2623,7 @@ async def _process_stream_step(
     cascade_id: str,
     state: _ReaderState,
     on_pending_interaction: OnPendingInteraction,
+    close_on_reply: bool = False,
 ) -> None:
     """
     Emit one streamed step: incremental deltas, then committed items on DONE.
@@ -2606,9 +2648,11 @@ async def _process_stream_step(
     :param cascade_id: agy cascade id (namespaces ids + message ids).
     :param state: Per-run shared trackers (incl. the per-step prefix trackers).
     :param on_pending_interaction: Async callback for a distinct interaction.
+    :param close_on_reply: Whether a DONE text reply may close the turn immediately.
     :returns: None.
     """
     if _is_generating_planner(step):
+        state.pending_reply_close = False
         if state.turn_active:
             state.planner_seen_for_turn = True
         # Reasoning precedes the response (§10.2), so emit its delta first.
@@ -2637,6 +2681,7 @@ async def _process_stream_step(
         cascade_id=cascade_id,
         state=state,
         on_pending_interaction=on_pending_interaction,
+        close_on_reply=close_on_reply,
     )
     # Once committed, the live block is retired by the committed message; drop both
     # prefix trackers so a later same-index step (e.g. an agy timeout-retry reusing
