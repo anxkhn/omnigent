@@ -19,6 +19,7 @@ import os
 import re
 import stat
 import subprocess
+import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from functools import cached_property
@@ -45,6 +46,8 @@ if TYPE_CHECKING:
     from omnigent.inner.sandbox import SandboxPolicy
 
 _log = logging.getLogger(__name__)
+_missing_plugin_install_paths_lock = threading.Lock()
+_warned_missing_plugin_install_paths: set[Path] = set()
 
 _SKILL_FAMILIES = frozenset({"claude", "codex", "cursor", "pi", "antigravity", "devin"})
 
@@ -625,10 +628,19 @@ def _plugin_install_paths(
                 )
                 continue
             if not is_dir:
-                _log.warning(
-                    "Skipping entry for plugin %r: installPath %r is not a directory", key, path
-                )
+                with _missing_plugin_install_paths_lock:
+                    should_warn = resolved not in _warned_missing_plugin_install_paths
+                    if should_warn:
+                        _warned_missing_plugin_install_paths.add(resolved)
+                if should_warn:
+                    _log.warning(
+                        "Skipping entry for plugin %r: installPath %r is not a directory",
+                        key,
+                        path,
+                    )
                 continue
+            with _missing_plugin_install_paths_lock:
+                _warned_missing_plugin_install_paths.discard(resolved)
             out[key] = resolved
             break
     return out

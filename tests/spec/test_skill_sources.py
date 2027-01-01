@@ -927,6 +927,82 @@ def test_claude_provider_install_path_from_later_scope_entry(
     assert "sp:using-superpowers" in names
 
 
+def test_claude_missing_plugin_install_path_warns_once_per_canonical_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Missing Claude plugin installPath logs a WARNING once per canonical path per process."""
+    home = tmp_path / "home"
+    plugins_dir = home / ".claude" / "plugins"
+    missing_dir = plugins_dir / "cache" / "mkt" / "pkg" / "1.0.0"
+    plugins_dir.mkdir(parents=True, exist_ok=True)
+    (plugins_dir / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "plugins": {"demo@mkt": [{"scope": "user", "installPath": str(missing_dir)}]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"demo@mkt": True}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.spec.skill_sources"):
+        assert resolve_harness_skills(_ctx(tmp_path / "ws", home), "claude-native") == []
+        assert resolve_harness_skills(_ctx(tmp_path / "ws", home), "claude-native") == []
+
+    warnings = [r.getMessage() for r in caplog.records if "is not a directory" in r.getMessage()]
+    assert len(warnings) == 1
+
+    # Another spelling of the same canonical path stays suppressed, while a distinct
+    # missing path warns once.
+    alt_spelling = plugins_dir / "cache" / "mkt" / "pkg" / "." / "1.0.0"
+    other_missing = plugins_dir / "cache" / "mkt" / "other" / "1.0.0"
+    (plugins_dir / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "plugins": {
+                    "demo@mkt": [{"scope": "user", "installPath": str(alt_spelling)}],
+                    "other@mkt": [{"scope": "user", "installPath": str(other_missing)}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"demo@mkt": True, "other@mkt": True}}),
+        encoding="utf-8",
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="omnigent.spec.skill_sources"):
+        assert resolve_harness_skills(_ctx(tmp_path / "ws", home), "claude-native") == []
+        assert resolve_harness_skills(_ctx(tmp_path / "ws", home), "claude-native") == []
+
+    extra_warnings = [
+        r.getMessage() for r in caplog.records if "is not a directory" in r.getMessage()
+    ]
+    assert len(extra_warnings) == 1
+    assert "other@mkt" in extra_warnings[0]
+
+    # Once the directory exists and is later removed again, the warning fires once more.
+    missing_dir.mkdir(parents=True)
+    assert resolve_harness_skills(_ctx(tmp_path / "ws", home), "claude-native") == []
+    missing_dir.rmdir()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="omnigent.spec.skill_sources"):
+        assert resolve_harness_skills(_ctx(tmp_path / "ws", home), "claude-native") == []
+        assert resolve_harness_skills(_ctx(tmp_path / "ws", home), "claude-native") == []
+
+    warnings_after = [
+        r.getMessage() for r in caplog.records if "is not a directory" in r.getMessage()
+    ]
+    assert len(warnings_after) == 1
+
+
 def _claude_home_plugin_installed(home: Path, key: str, skill: str) -> None:
     """Install (not toggle) one plugin + skill under a fake ~/.claude."""
     install = home / ".claude" / "plugins" / "cache" / "mkt" / key.split("@")[0] / "1.0.0"
