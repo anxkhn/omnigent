@@ -1148,6 +1148,7 @@ async def test_relay_publishes_failed_status_on_tunnel_close(
             assert record.attributes["intentional_stop"] is False
             assert record.attributes["cached_session_status"] == "running"
             assert record.attributes["decision"] == "failed_mid_turn"
+            assert record.levelno == logging.WARNING
             assert record.exc_info is not None
     finally:
         gate.set()
@@ -1413,6 +1414,7 @@ async def test_relay_suppresses_disconnect_error_on_intentional_stop(
     from omnigent.server.routes import sessions as sessions_module
 
     sessions_module._runner_relay_tasks.clear()
+    caplog.set_level(logging.INFO, logger="omnigent.server.routes.sessions")
     gate = asyncio.Event()
     fake_runner = _TunnelCloseRunnerClient(gate)
     store = _RecordingLabelStore()
@@ -1453,6 +1455,8 @@ async def test_relay_suppresses_disconnect_error_on_intentional_stop(
         assert record.attributes["intentional_stop"] is True
         assert record.attributes["cached_session_status"] is None
         assert record.attributes["decision"] == "intentional_stop"
+        assert record.levelno == logging.INFO
+        assert record.exc_info is None
 
         # No durable runner_disconnected label persists, so snapshots and
         # child summaries stay clean.
@@ -2503,6 +2507,7 @@ async def test_relay_stays_quiet_when_runner_leaves_an_idle_session(
         0.0,
     )
     sessions_module._runner_relay_tasks.clear()
+    caplog.set_level(logging.INFO, logger="omnigent.server.routes.sessions")
     gate = asyncio.Event()
     frames = [
         'data: {"type": "session.status", "status": "running"}\n\n',
@@ -2553,6 +2558,8 @@ async def test_relay_stays_quiet_when_runner_leaves_an_idle_session(
         assert record.attributes["intentional_stop"] is False
         assert record.attributes["cached_session_status"] == "idle"
         assert record.attributes["decision"] == "idle_no_failure"
+        assert record.levelno == logging.INFO
+        assert record.exc_info is None
     finally:
         gate.set()
         if collector is not None:
@@ -4385,6 +4392,7 @@ async def test_offline_sweep_saved_subagent_turn_without_a_cached_edge(
 )
 async def test_relay_does_not_fail_turn_during_server_shutdown(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     mark_older_than_grace: bool,
 ) -> None:
     """
@@ -4407,6 +4415,7 @@ async def test_relay_does_not_fail_turn_during_server_shutdown(
     production_grace_s = orchestration.RUNNER_DISCONNECT_GRACE_S
     monkeypatch.setattr(orchestration, "RUNNER_DISCONNECT_GRACE_S", 0.0)
     sessions_module._runner_relay_tasks.clear()
+    caplog.set_level(logging.INFO, logger="omnigent.server.routes.sessions")
     gate = asyncio.Event()
     fake_runner = _TunnelCloseRunnerClient(gate)
     store = _RecordingLabelStore(live_status="running")
@@ -4433,6 +4442,14 @@ async def test_relay_does_not_fail_turn_during_server_shutdown(
 
         assert session_id not in store.labels, "shutdown-time drop persisted failure labels"
         assert sessions_module._session_status_cache.get(session_id) == "running"
+        record = next(
+            r
+            for r in caplog.records
+            if getattr(r, "event_name", None) == "runner_stream_disconnected"
+        )
+        assert record.attributes["decision"] == "server_shutdown"
+        assert record.levelno == logging.INFO
+        assert record.exc_info is None
     finally:
         shutdown_state.reset_for_tests()
         gate.set()

@@ -13304,11 +13304,17 @@ async def _relay_runner_stream(
             )
             # One row per outage outcome: which branch below fired, how long the
             # runner was gone against the grace, and how many retries it got.
-            _logger.warning(
+            expected_disconnect = decision in (
+                "intentional_stop",
+                "idle_no_failure",
+                "server_shutdown",
+            )
+            log_disconnect = _logger.info if expected_disconnect else _logger.warning
+            log_disconnect(
                 "Relay: runner transport lost for session=%s (%s)",
                 session_id,
                 decision,
-                exc_info=True,
+                exc_info=None if expected_disconnect else True,
                 extra=debug_event(
                     "runner_stream_disconnected",
                     session_id=session_id,
