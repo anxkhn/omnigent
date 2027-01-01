@@ -10339,11 +10339,6 @@ def create_runner_app(
                             conversation_id
                         )
                     if has_queued_messages or pending_bridge_dir is not None:
-                        if conversation_id not in _session_histories:
-                            _session_histories[conversation_id] = await _load_history_as_input(
-                                conversation_id,
-                                drop_item_id=message_body.get("persisted_item_id"),
-                            )
                         _session_message_buffers.setdefault(conversation_id, []).append(
                             message_body
                         )

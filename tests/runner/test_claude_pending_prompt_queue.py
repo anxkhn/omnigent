@@ -655,3 +655,90 @@ def test_prompt_wait_expired_failure_carries_content_only_within_the_limit(
         failure = runner_app._prompt_wait_expired_failure({**body, "content": malformed})
         assert "input_content" not in failure
         assert failure["input_only"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prequeue", [False, True])
+async def test_buffering_claude_native_message_skips_server_history_load(
+    pending_prompt: dict[str, bool],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    prequeue: bool,
+) -> None:
+    """Buffering behind a pending prompt or queue skips server history for claude-native."""
+    import httpx
+
+    item_requests: list[tuple[str, str]] = []
+
+    class _RecordingServerClient(NullServerClient):
+        async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+            if url.endswith("/items"):
+                item_requests.append(("GET", url))
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "id": "item_1",
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": "prior"}],
+                            }
+                        ],
+                        "has_more": False,
+                    },
+                )
+            return await super().get(url, **kwargs)
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="t",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "claude-native"}),
+    )
+
+    async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        return spec
+
+    harness = _SnapshotHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+            _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+        ]
+    )
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=resolver,
+        server_client=_RecordingServerClient(),  # type: ignore[arg-type]
+    )
+    sid = uuid.uuid4().hex
+
+    async def bridge_id(**_: Any) -> str:
+        return "label-owned-bridge"
+
+    monkeypatch.setattr(runner_app, "_claude_native_bridge_id_for_session", bridge_id)
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "claude-native")
+
+    async with _runner_client(app) as client:
+        try:
+            created = await client.post(
+                "/v1/sessions", json={"session_id": sid, "agent_id": uuid.uuid4().hex}
+            )
+            assert created.status_code == 201
+            item_requests.clear()
+            runner_app._session_histories_ref.pop(sid, None)
+            if prequeue:
+                app.state.session_message_buffers[sid] = [_message("earlier")]
+            response = await client.post(f"/v1/sessions/{sid}/events", json=_message("follow-up"))
+            assert response.status_code == 202
+            assert response.json()["status"] == "buffered"
+            assert item_requests == []
+            assert sid not in runner_app._session_histories_ref
+        finally:
+            waiter = app.state.claude_prompt_waiters.pop(sid, None)
+            if waiter is not None:
+                waiter.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await waiter
+            app.state.session_message_buffers.pop(sid, None)
+            runner_app._session_histories_ref.pop(sid, None)
