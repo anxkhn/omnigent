@@ -93,7 +93,13 @@ from omnigent.server.launch_resolver import (
     resolve_launch_harness,
 )
 from omnigent.spec import AgentSpec
+from omnigent.stores.conversation_store import (
+    FACTORY_STARTED_BY_LABEL_KEY,
+    FACTORY_STOPPED_BY_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+)
 from omnigent.stores.host_store import Host
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 _logger = logging.getLogger(__name__)
 
@@ -692,6 +698,9 @@ def list_identities(
     launch_request: Request | None = None,
     sandbox_placements: dict[str, bool] | None = None,
     loaded_hosts: dict[str, Host] | None = None,
+    loaded_sessions: dict[str, Conversation | None] | None = None,
+    session_label_keys: Sequence[str] = (),
+    include_lead_session_actors: bool = False,
 ) -> dict[str, Any]:
     """One page of the project's identities, oldest first, and its router."""
     project = caller.project
@@ -737,6 +746,56 @@ def list_identities(
             present=[item.id for item in all_identities],
         ),
     }
+    conversations = factory.conversation_store
+    active_ids = list(
+        dict.fromkeys(
+            item["active_session_id"] for item in result["data"] if item["active_session_id"]
+        )
+    )
+    sessions_by_id: dict[str, Conversation | None] = {}
+    if conversations is not None and active_ids:
+        base_label_keys: tuple[str, ...] = (
+            (
+                FACTORY_STARTED_BY_LABEL_KEY,
+                FACTORY_STOPPED_BY_LABEL_KEY,
+                PROJECT_IDENTITY_LABEL_KEY,
+                CLOSED_LABEL_KEY,
+            )
+            if include_lead_session_actors
+            else (CLOSED_LABEL_KEY,)
+        )
+        label_keys = tuple(dict.fromkeys((*base_label_keys, *session_label_keys)))
+        sessions = conversations.get_conversations(active_ids, label_keys=label_keys)
+        sessions_by_id = {session_id: sessions.get(session_id) for session_id in active_ids}
+        if loaded_sessions is not None:
+            loaded_sessions.update(sessions_by_id)
+    if conversations is not None:
+        for item in result["data"]:
+            active_id = item["active_session_id"]
+            if not active_id:
+                continue
+            session = sessions_by_id.get(active_id)
+            stopped = (
+                session is None
+                or session.archived
+                or is_session_closed(session.labels, session.title, conversation_id=session.id)
+            )
+            if session is None:
+                factory.identities.release_active_session(project.id, item["id"], active_id)
+            if stopped:
+                item["active_session_id"] = None
+            if (
+                include_lead_session_actors
+                and item["is_lead"]
+                and session is not None
+                and session.project_id == project.id
+                and session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == LEAD_IDENTITY_UUID
+                and caller.level >= LEVEL_MANAGE
+            ):
+                key = FACTORY_STOPPED_BY_LABEL_KEY if stopped else FACTORY_STARTED_BY_LABEL_KEY
+                actor = session.labels.get(key)
+                if actor:
+                    item["session_stopped_by" if stopped else "session_started_by"] = actor
     if loaded_hosts is not None:
         loaded_hosts.update(agents.hosts or {})
     return result

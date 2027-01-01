@@ -259,6 +259,55 @@ async def test_listing_clears_stale_role_sessions_and_keeps_router_events(
     )
 
 
+async def test_identity_list_tool_matches_rest_roster_across_archive_and_restore(
+    board: Any, db_uri: str, tmp_path: Path
+) -> None:
+    """Factory ``identity_list`` tool masks archived Lead sessions like the REST roster."""
+    client, app, project_id = board
+    _with_tools(client, db_uri)
+    factory = app.state.factory
+    conversations = SqlAlchemyConversationStore(db_uri)
+    agent_id = _server_agent(db_uri, tmp_path)
+
+    lead_sid = _agent_in(db_uri, project_id, agent_id=agent_id)[ORCHESTRATION_SOURCE_HEADER]
+    caller_agent = _agent_in(db_uri, project_id, agent_id=agent_id)
+    conversations.set_labels(lead_sid, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+    assert factory.identities.set_active_session(project_id, LEAD, lead_sid)
+
+    async def lead_active_ids() -> tuple[str | None, str | None]:
+        # Call the tool before REST so REST cannot mask tool-side behavior.
+        failed, page = await _call(client, caller_agent, "identity_list")
+        assert not failed, page
+        tool_lead = next(row for row in page["data"] if row["id"] == LEAD)
+        rest = await client.get(_url(project_id), headers=AS_ALICE)
+        assert rest.status_code == 200, rest.text
+        rest_lead = next(row for row in rest.json()["data"] if row["id"] == LEAD)
+        return tool_lead["active_session_id"], rest_lead["active_session_id"]
+
+    assert await lead_active_ids() == (lead_sid, lead_sid)
+
+    archived = await client.patch(
+        f"/v1/sessions/{lead_sid}", json={"archived": True}, headers=AS_ALICE
+    )
+    assert archived.status_code == 200, archived.text
+    assert await lead_active_ids() == (None, None)
+    assert factory.identities.get_identity(project_id, LEAD).active_session_id == lead_sid
+
+    restored = await client.patch(
+        f"/v1/sessions/{lead_sid}", json={"archived": False}, headers=AS_ALICE
+    )
+    assert restored.status_code == 200, restored.text
+    assert await lead_active_ids() == (lead_sid, lead_sid)
+
+    conversations.set_labels(lead_sid, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+    assert await lead_active_ids() == (None, None)
+    assert factory.identities.get_identity(project_id, LEAD).active_session_id == lead_sid
+
+    assert await conversations.delete_conversation(lead_sid)
+    assert await lead_active_ids() == (None, None)
+    assert factory.identities.get_identity(project_id, LEAD).active_session_id is None
+
+
 @pytest.mark.parametrize("lead", [False], ids=["role"])
 async def test_listing_cannot_clear_a_concurrent_role_relaunch(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, lead: bool

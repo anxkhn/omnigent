@@ -23,7 +23,6 @@ from omnigent.factory.identity_sessions import start_identity_session, unbound_s
 from omnigent.factory.identity_store import (
     IDENTITY_INSTRUCTIONS_MAX_BYTES,
     IDENTITY_PAGE_MAX,
-    LEAD_IDENTITY_UUID,
     RETIRE_REASON_MAX_CHARS,
     REVIEWER_IDENTITY_MAX,
     SESSION_OVERRIDE_KEYS,
@@ -37,19 +36,12 @@ from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.server.routes._session_create_validation import server_sandbox_providers
 from omnigent.stores.conversation_store import (
-    FACTORY_STARTED_BY_LABEL_KEY,
-    FACTORY_STOPPED_BY_LABEL_KEY,
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
-    PROJECT_IDENTITY_LABEL_KEY,
     STARTUP_LABEL,
     ConversationStore,
 )
 from omnigent.stores.host_store import Host, HostStore
-from omnigent.util.session_lifecycle import (
-    CLOSED_LABEL_KEY,
-    is_session_closed,
-    title_without_closed_marker,
-)
+from omnigent.util.session_lifecycle import title_without_closed_marker
 
 #: Default page of ``GET /v1/projects/{project_id}/identities``.
 IDENTITY_PAGE = 50
@@ -284,6 +276,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         """The project's identities, oldest first, and the one that receives routed events."""
         sandbox_placements: dict[str, bool] = {}
         loaded_hosts: dict[str, Host] = {}
+        loaded_sessions: dict[str, Conversation | None] = {}
         result = await run(
             request,
             caller,
@@ -293,62 +286,13 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
             limit=limit,
             sandbox_placements=sandbox_placements if include_sessions else None,
             loaded_hosts=loaded_hosts if include_sessions else None,
+            loaded_sessions=loaded_sessions,
+            session_label_keys=_ROSTER_SESSION_LABEL_KEYS if include_sessions else (),
+            include_lead_session_actors=True,
         )
         result["lead_session_controls"] = True
         factory = factory_for(request, caller.project.user_id)
         conversations = factory.conversation_store
-        loaded_sessions: dict[str, Conversation | None] = {}
-        label_keys: tuple[str, ...] = (
-            FACTORY_STARTED_BY_LABEL_KEY,
-            FACTORY_STOPPED_BY_LABEL_KEY,
-            PROJECT_IDENTITY_LABEL_KEY,
-            CLOSED_LABEL_KEY,
-        )
-        if include_sessions:
-            label_keys = tuple(dict.fromkeys((*label_keys, *_ROSTER_SESSION_LABEL_KEYS)))
-        active_ids = list(
-            dict.fromkeys(
-                item["active_session_id"] for item in result["data"] if item["active_session_id"]
-            )
-        )
-        if conversations is not None and active_ids:
-            sessions = await asyncio.to_thread(
-                conversations.get_conversations, active_ids, label_keys=label_keys
-            )
-            loaded_sessions = {session_id: sessions.get(session_id) for session_id in active_ids}
-        for item in result["data"]:
-            active_id = item["active_session_id"]
-            if active_id and conversations is not None:
-                session = loaded_sessions.get(active_id)
-                stopped = (
-                    session is None
-                    or session.archived
-                    or is_session_closed(session.labels, session.title, conversation_id=session.id)
-                )
-                if session is None:
-                    await asyncio.to_thread(
-                        factory.identities.release_active_session,
-                        caller.project.id,
-                        item["id"],
-                        active_id,
-                    )
-                if stopped:
-                    item["active_session_id"] = None
-                if (
-                    item["is_lead"]
-                    and session is not None
-                    and session.project_id == caller.project.id
-                    and session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == LEAD_IDENTITY_UUID
-                ):
-                    if caller.level >= LEVEL_MANAGE:
-                        key = (
-                            FACTORY_STOPPED_BY_LABEL_KEY
-                            if stopped
-                            else FACTORY_STARTED_BY_LABEL_KEY
-                        )
-                        actor = session.labels.get(key)
-                        if actor:
-                            item["session_stopped_by" if stopped else "session_started_by"] = actor
         if include_sessions:
             if not server_sandbox_providers(request):
                 sandbox_placements.clear()
